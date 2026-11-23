@@ -81,6 +81,25 @@ impl NcbiHarvester {
         if self.api_key.is_some() { 10 } else { 3 }
     }
 
+    pub fn current_api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.api_key.is_some()
+    }
+
+    pub fn set_api_key(&mut self, api_key: Option<String>) {
+        self.api_key = api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.min_interval = if self.api_key.is_some() {
+            Duration::from_millis(105)
+        } else {
+            Duration::from_millis(340)
+        };
+    }
+
     fn throttle(&mut self) {
         if let Some(prev) = self.last_request_at {
             let elapsed = prev.elapsed();
@@ -285,11 +304,27 @@ impl NcbiHarvester {
                 self.download_entrez_flatfile(accession, "nuccore", "gbwithparts", gate, window)
             }
             NcbiDataType::LinearChromosome => {
-                // For multi-hundred-Mb chromosomes, default to a 100 kb annotated window unless explicitly overridden
-                let win = window.or(Some((11_780_000, 11_830_000)));
+                // Query chromosome length so shorter chromosomes (e.g. yeast Chr I ~230 kb) are never
+                // requested outside [1..=slen] when clamping the default 50 kb window.
+                let seq_len = self.fetch_nuccore_sequence_length(accession);
+                let win = clamp_chromosome_fetch_window(seq_len, window);
                 self.download_entrez_flatfile(accession, "nuccore", "gbwithparts", gate, win)
             }
         }
+    }
+
+    fn fetch_nuccore_sequence_length(&mut self, accession: &str) -> Option<u64> {
+        self.throttle();
+        let mut esum_url = format!(
+            "{}/esummary.fcgi?db=nuccore&id={}&retmode=json",
+            EUTILS_BASE,
+            url_encode_component(accession)
+        );
+        self.append_auth_params(&mut esum_url);
+        let json: serde_json::Value = self.agent.get(&esum_url).call().ok()?.into_json().ok()?;
+        let uids = json["result"]["uids"].as_array()?;
+        let first_uid = uids.first()?.as_str()?;
+        json["result"][first_uid]["slen"].as_u64()
     }
 
     fn download_entrez_flatfile(
@@ -414,7 +449,7 @@ impl NcbiHarvester {
                         refseq_accession: refseq,
                         genbank_accession: genbank,
                         length_bp,
-                        centromere_bp: Some(length_bp / 2),
+                        centromere_bp: None,
                         gc_percent,
                         gene_count: None,
                     });
@@ -480,5 +515,43 @@ impl NcbiHarvester {
             .map_err(|e| format!("EFetch stream decode failed: {}", e))?;
         let (_, _, seq) = parse_fasta(&raw).ok_or_else(|| "Invalid FASTA returned by NCBI EFetch".to_string())?;
         Ok(seq)
+    }
+}
+
+/// Clamps an optional `(start, end)` 1-based chromosome fetch window against an actual NCBI `slen`
+/// chromosome length, selecting a sensible default 50 kb slice when no window was specified.
+pub fn clamp_chromosome_fetch_window(
+    actual_len_bp: Option<u64>,
+    requested: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    const DEFAULT_CHR1_WIN: (u64, u64) = (11_780_000, 11_830_000);
+    const DEFAULT_WINDOW_BP: u64 = 50_000;
+
+    let Some(len) = actual_len_bp.filter(|&n| n > 0) else {
+        return requested.or(Some(DEFAULT_CHR1_WIN));
+    };
+
+    if let Some((req_s, req_e)) = requested {
+        let s = req_s.max(1);
+        let e = req_e.max(s);
+        if s <= len {
+            return Some((s, e.min(len)));
+        }
+        let span = e.saturating_sub(s).clamp(1, 100_000);
+        let clamped_e = len;
+        let clamped_s = clamped_e.saturating_sub(span).max(1);
+        return Some((clamped_s, clamped_e));
+    }
+
+    if len <= 100_000 {
+        Some((1, len))
+    } else if len >= DEFAULT_CHR1_WIN.1 {
+        Some(DEFAULT_CHR1_WIN)
+    } else {
+        let half = DEFAULT_WINDOW_BP / 2;
+        let mid = len / 2;
+        let s = mid.saturating_sub(half).max(1);
+        let e = (mid + half).min(len);
+        Some((s, e))
     }
 }

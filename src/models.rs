@@ -123,6 +123,8 @@ pub struct AnnotationFeature {
     pub cytoband: Option<String>,
     pub note: String,
     pub qualifiers: Vec<(String, String)>,
+    #[serde(default)]
+    pub exons: Vec<(u64, u64)>,
     pub source_url: String,
 }
 

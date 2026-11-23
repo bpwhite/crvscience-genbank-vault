@@ -173,7 +173,9 @@ pub fn export_region(
                 }
             }
             if record.topology_circular && start_1based > end_1based {
-                a.end >= start_1based || a.start <= end_1based
+                (a.start > a.end) || a.end >= start_1based || a.start <= end_1based
+            } else if record.topology_circular && a.start > a.end {
+                end_1based >= a.start || start_1based <= a.end
             } else {
                 a.start <= end_1based && a.end >= start_1based
             }
@@ -211,12 +213,32 @@ pub fn export_region(
             gb.push_str(&format!("ACCESSION   {}\n", record.accession));
             gb.push_str(&format!("SOURCE      {}\n", record.organism));
             gb.push_str("FEATURES             Location/Qualifiers\n");
+            let slice_len = seq.len() as u64;
             for feat in &overlapping {
-                let rel_s = feat.start.saturating_sub(start_1based).saturating_add(1);
-                let rel_e = feat.end.saturating_sub(start_1based).saturating_add(1).min(seq.len() as u64);
-                let loc = match feat.strand {
-                    Strand::Reverse => format!("complement({}..{})", rel_s, rel_e),
-                    _ => format!("{}..{}", rel_s, rel_e),
+                let (mapped_intervals, mapped_strand) = remap_feature_for_slice(
+                    record,
+                    feat,
+                    start_1based,
+                    end_1based,
+                    slice_len,
+                    effective_strand,
+                );
+                if mapped_intervals.is_empty() {
+                    continue;
+                }
+                let loc_body = if mapped_intervals.len() == 1 {
+                    let (a, b) = mapped_intervals[0];
+                    format!("{}..{}", a, b)
+                } else {
+                    let parts: Vec<String> = mapped_intervals
+                        .iter()
+                        .map(|(a, b)| format!("{}..{}", a, b))
+                        .collect();
+                    format!("join({})", parts.join(","))
+                };
+                let loc = match mapped_strand {
+                    Strand::Reverse => format!("complement({})", loc_body),
+                    _ => loc_body,
                 };
                 gb.push_str(&format!("     {:<15} {}\n", feat.feature_type, loc));
                 gb.push_str(&format!("                     /gene=\"{}\"\n", feat.symbol));
@@ -239,12 +261,12 @@ pub fn export_region(
             gb
         }
         ExportFormat::Gff3 => {
+            let seqid = chromosome.as_deref().unwrap_or(&record.accession);
             let mut gff = String::from("##gff-version 3\n");
             gff.push_str(&format!(
                 "##sequence-region {} {} {}\n",
-                record.accession, start_1based, end_1based
+                seqid, start_1based, end_1based
             ));
-            let seqid = chromosome.as_deref().unwrap_or(&record.accession);
             for feat in &overlapping {
                 let prod = feat.product.replace(';', "%3B").replace('=', "%3D");
                 gff.push_str(&format!(
@@ -260,8 +282,15 @@ pub fn export_region(
                 ));
             }
             gff.push_str("##FASTA\n");
-            gff.push_str(&header);
-            gff.push('\n');
+            gff.push_str(&format!(
+                ">{} {}:{}-{}({}) {}\n",
+                seqid,
+                record.accession,
+                start_1based,
+                end_1based,
+                effective_strand.symbol(),
+                record.organism
+            ));
             for chunk in seq.as_bytes().chunks(70) {
                 if let Ok(s) = std::str::from_utf8(chunk) {
                     gff.push_str(s);
@@ -479,7 +508,7 @@ pub fn build_multifasta_report(
 
         let raw_seq_owned: String;
         let raw_sequence_ref: &str = if rec.sequence.is_empty() {
-            "NNNNNNNNNN"
+            ""
         } else if opts.uppercase {
             raw_seq_owned = rec.sequence.to_ascii_uppercase();
             &raw_seq_owned
@@ -487,7 +516,11 @@ pub fn build_multifasta_report(
             &rec.sequence
         };
 
-        let wrapped_sequence = wrap_fasta_sequence(raw_sequence_ref, opts.wrap_width);
+        let wrapped_sequence = if raw_sequence_ref.is_empty() {
+            String::new()
+        } else {
+            wrap_fasta_sequence(raw_sequence_ref, opts.wrap_width)
+        };
         let cached_seq_len = rec.sequence.len();
 
         let (gc_percent, ambig_count) = if is_aa {
@@ -575,5 +608,109 @@ pub fn build_multifasta_report(
         max_len,
         mean_gc_percent,
         combined_fasta,
+    }
+}
+
+fn remap_feature_for_slice(
+    record: &VaultRecord,
+    feat: &AnnotationFeature,
+    start_1based: u64,
+    end_1based: u64,
+    slice_len: u64,
+    effective_strand: Strand,
+) -> (Vec<(u64, u64)>, Strand) {
+    if slice_len == 0 {
+        return (Vec::new(), feat.strand);
+    }
+    let fallback = [(feat.start, feat.end)];
+    let raw_intervals: &[(u64, u64)] = if feat.exons.is_empty() {
+        &fallback
+    } else {
+        &feat.exons
+    };
+
+    let wraps_origin = record.topology_circular && start_1based > end_1based;
+    let pre_len = if wraps_origin {
+        record.length.saturating_sub(start_1based).saturating_add(1)
+    } else {
+        0
+    };
+
+    let mut pieces: Vec<(u64, u64)> = Vec::new();
+    let mut push_piece = |ps: u64, pe: u64| {
+        if ps > pe {
+            return;
+        }
+        if wraps_origin {
+            if pe >= start_1based && ps <= record.length {
+                let cs = ps.max(start_1based);
+                let ce = pe.min(record.length);
+                if cs <= ce {
+                    let a = (cs - start_1based + 1).clamp(1, slice_len);
+                    let b = (ce - start_1based + 1).clamp(1, slice_len);
+                    if a <= b {
+                        pieces.push((a, b));
+                    }
+                }
+            }
+            if ps <= end_1based && pe >= 1 {
+                let cs = ps.max(1);
+                let ce = pe.min(end_1based);
+                if cs <= ce {
+                    let a = (pre_len + cs).clamp(1, slice_len);
+                    let b = (pre_len + ce).clamp(1, slice_len);
+                    if a <= b {
+                        pieces.push((a, b));
+                    }
+                }
+            }
+        } else if pe >= start_1based && ps <= end_1based {
+            let cs = ps.max(start_1based);
+            let ce = pe.min(end_1based);
+            if cs <= ce {
+                let a = (cs - start_1based + 1).clamp(1, slice_len);
+                let b = (ce - start_1based + 1).clamp(1, slice_len);
+                if a <= b {
+                    pieces.push((a, b));
+                }
+            }
+        }
+    };
+
+    for &(s, e) in raw_intervals {
+        if record.topology_circular && s > e {
+            push_piece(s, record.length);
+            push_piece(1, e);
+        } else {
+            push_piece(s, e);
+        }
+    }
+
+    pieces.sort_by_key(|&(a, b)| (a, b));
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in pieces {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1.saturating_add(1) {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+
+    if !record.data_type.is_amino_acid() && effective_strand == Strand::Reverse {
+        let mut flipped: Vec<(u64, u64)> = merged
+            .into_iter()
+            .map(|(a, b)| (slice_len - b + 1, slice_len - a + 1))
+            .collect();
+        flipped.sort_by_key(|&(a, b)| (a, b));
+        let rev_strand = match feat.strand {
+            Strand::Forward => Strand::Reverse,
+            Strand::Reverse => Strand::Forward,
+            Strand::Unstranded => Strand::Unstranded,
+        };
+        (flipped, rev_strand)
+    } else {
+        (merged, feat.strand)
     }
 }

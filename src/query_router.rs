@@ -195,7 +195,7 @@ fn build_gated_ncbi_endpoints(
     match gate {
         NcbiDataType::Nucleotide => {
             let term = format!(
-                "({}) AND biomol_mrna[PROP] OR ({} AND linear[Topology] NOT \"complete genome\"[Title])",
+                "(({}) AND biomol_mrna[PROP]) OR (({}) AND linear[Topology] NOT \"complete genome\"[Title])",
                 raw_query, raw_query
             );
             (

@@ -136,25 +136,28 @@ fn build_accession_entry(
 
 /// Infers the default 5-type NCBI gate directly from an NCBI RefSeq/GenBank accession prefix.
 pub fn infer_gate_for_accession(acc_upper: &str) -> NcbiDataType {
-    if acc_upper.starts_with("NP_")
-        || acc_upper.starts_with("XP_")
-        || acc_upper.starts_with("WP_")
-        || acc_upper.starts_with("YP_")
-        || acc_upper.starts_with("P0")
-        || acc_upper.starts_with("Q9")
+    let upper = acc_upper.trim().to_ascii_uppercase();
+    if upper.starts_with("NP_")
+        || upper.starts_with("XP_")
+        || upper.starts_with("WP_")
+        || upper.starts_with("YP_")
+        || upper.starts_with("P0")
+        || upper.starts_with("Q9")
     {
         NcbiDataType::Protein
-    } else if acc_upper.starts_with("GCF_") || acc_upper.starts_with("GCA_") {
+    } else if upper.starts_with("GCF_") || upper.starts_with("GCA_") {
         NcbiDataType::LinearGenome
-    } else if acc_upper.starts_with("NC_012920")
-        || acc_upper.starts_with("J01415")
-        || acc_upper.starts_with("NC_000909")
-        || acc_upper.starts_with("NC_013967")
-        || acc_upper.starts_with("NC_001732")
-        || acc_upper.starts_with("NC_001733")
+    } else if upper.starts_with("NC_012920")
+        || upper.starts_with("J01415")
+        || upper.starts_with("NC_000909")
+        || upper.starts_with("NC_013967")
+        || upper.starts_with("NC_001732")
+        || upper.starts_with("NC_001733")
+        || upper.starts_with("NZ_CP")
+        || (upper.starts_with("CP") && upper.as_bytes().get(2).is_some_and(u8::is_ascii_digit))
     {
         NcbiDataType::CircularGenome
-    } else if acc_upper.starts_with("NC_0000") || acc_upper.starts_with("NC_0723") || acc_upper.starts_with("CM0006") {
+    } else if upper.starts_with("NC_0000") || upper.starts_with("NC_0723") || upper.starts_with("CM0006") {
         NcbiDataType::LinearChromosome
     } else {
         NcbiDataType::Nucleotide
@@ -210,16 +213,28 @@ pub fn parse_genbank_flatfile(raw: &str, target_gate: NcbiDataType, source_url: 
     let mut organism = String::from("Unknown organism");
     let mut tax_id: u32 = 0;
 
+    let mut in_definition = false;
     let mut in_features = false;
     let mut in_origin = false;
     let mut sequence = String::new();
     let mut annotations: Vec<AnnotationFeature> = Vec::new();
     let mut current_feat: Option<AnnotationFeature> = None;
     let mut last_qual_idx: Option<usize> = None;
+    let mut pending_location = String::new();
 
     for raw_line in raw.lines() {
         if raw_line.starts_with("//") {
             break;
+        }
+        if !in_features && !in_origin && in_definition {
+            if raw_line.starts_with(' ') && !raw_line.trim().is_empty() {
+                if !definition.is_empty() {
+                    definition.push(' ');
+                }
+                definition.push_str(raw_line.trim());
+                continue;
+            }
+            in_definition = false;
         }
         if raw_line.starts_with("LOCUS") {
             let tokens: Vec<&str> = raw_line.split_whitespace().collect();
@@ -239,6 +254,7 @@ pub fn parse_genbank_flatfile(raw: &str, target_gate: NcbiDataType, source_url: 
         }
         if let Some(rest) = raw_line.strip_prefix("DEFINITION") {
             definition = rest.trim().to_string();
+            in_definition = true;
             continue;
         }
         if let Some(rest) = raw_line.strip_prefix("VERSION") {
@@ -266,7 +282,7 @@ pub fn parse_genbank_flatfile(raw: &str, target_gate: NcbiDataType, source_url: 
         }
         if raw_line.starts_with("ORIGIN") {
             if let Some(feat) = current_feat.take() {
-                annotations.push(feat);
+                finalize_genbank_feature(feat, &mut annotations, &mut tax_id);
             }
             in_features = false;
             in_origin = true;
@@ -291,22 +307,13 @@ pub fn parse_genbank_flatfile(raw: &str, target_gate: NcbiDataType, source_url: 
 
             if leading_spaces <= 8 && !trimmed.starts_with('/') {
                 if let Some(prev) = current_feat.take() {
-                    if prev.feature_type != "source" {
-                        annotations.push(prev);
-                    } else {
-                        for (k, v) in &prev.qualifiers {
-                            if k == "db_xref" && v.starts_with("taxon:") {
-                                if let Ok(tid) = v.trim_start_matches("taxon:").parse::<u32>() {
-                                    tax_id = tid;
-                                }
-                            }
-                        }
-                    }
+                    finalize_genbank_feature(prev, &mut annotations, &mut tax_id);
                 }
                 let mut parts = trimmed.splitn(2, char::is_whitespace);
                 let ftype = parts.next().unwrap_or("misc_feature").to_string();
                 let loc_str = parts.next().unwrap_or("1..1").trim();
-                let (start, end, strand) = parse_genbank_location(loc_str);
+                pending_location = loc_str.to_string();
+                let (start, end, strand, exons) = parse_genbank_location_intervals(&pending_location);
                 let idx = annotations.len() + 1;
                 current_feat = Some(AnnotationFeature {
                     id: format!("feat_{}", idx),
@@ -323,6 +330,7 @@ pub fn parse_genbank_flatfile(raw: &str, target_gate: NcbiDataType, source_url: 
                     cytoband: None,
                     note: String::new(),
                     qualifiers: Vec::new(),
+                    exons,
                     source_url: source_url.to_string(),
                 });
                 last_qual_idx = None;
@@ -348,15 +356,21 @@ pub fn parse_genbank_flatfile(raw: &str, target_gate: NcbiDataType, source_url: 
                         let v_clone = v.clone();
                         apply_qualifier_to_feature(feat, &k_clone, &v_clone);
                     }
+                } else if !pending_location.is_empty() {
+                    pending_location.push_str(trimmed);
+                    let (start, end, strand, exons) =
+                        parse_genbank_location_intervals(&pending_location);
+                    feat.start = start;
+                    feat.end = end;
+                    feat.strand = strand;
+                    feat.exons = exons;
                 }
             }
         }
     }
 
     if let Some(prev) = current_feat.take() {
-        if prev.feature_type != "source" {
-            annotations.push(prev);
-        }
+        finalize_genbank_feature(prev, &mut annotations, &mut tax_id);
     }
 
     if accession.is_empty() {
@@ -415,6 +429,26 @@ pub fn parse_genbank_flatfile(raw: &str, target_gate: NcbiDataType, source_url: 
     })
 }
 
+fn finalize_genbank_feature(
+    prev: AnnotationFeature,
+    annotations: &mut Vec<AnnotationFeature>,
+    tax_id: &mut u32,
+) {
+    if prev.feature_type == "source" {
+        for (k, v) in &prev.qualifiers {
+            if k == "db_xref" {
+                if let Some(rest) = v.strip_prefix("taxon:") {
+                    if let Ok(tid) = rest.trim().parse::<u32>() {
+                        *tax_id = tid;
+                    }
+                }
+            }
+        }
+    } else {
+        annotations.push(prev);
+    }
+}
+
 fn apply_qualifier_to_feature(feat: &mut AnnotationFeature, key: &str, val: &str) {
     match key {
         "gene" | "region_name" | "standard_name" => {
@@ -450,34 +484,73 @@ fn apply_qualifier_to_feature(feat: &mut AnnotationFeature, key: &str, val: &str
     }
 }
 
-pub fn parse_genbank_location(loc: &str) -> (u64, u64, Strand) {
+/// Parses a GenBank location expression (including `complement(...)` and multi-exon `join(...)`)
+/// into `(overall_start, overall_end, strand, exon_intervals)`.
+pub fn parse_genbank_location_intervals(loc: &str) -> (u64, u64, Strand, Vec<(u64, u64)>) {
     let strand = if loc.contains("complement(") {
         Strand::Reverse
     } else {
         Strand::Forward
     };
-    let mut nums: Vec<u64> = Vec::new();
-    let mut cur = String::new();
-    for ch in loc.chars() {
-        if ch.is_ascii_digit() {
-            cur.push(ch);
-        } else if !cur.is_empty() {
+
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    for segment in loc.split(',') {
+        let mut nums: Vec<u64> = Vec::new();
+        let mut cur = String::new();
+        for ch in segment.chars() {
+            if ch.is_ascii_digit() {
+                cur.push(ch);
+            } else if !cur.is_empty() {
+                if let Ok(n) = cur.parse::<u64>() {
+                    nums.push(n);
+                }
+                cur.clear();
+            }
+        }
+        if !cur.is_empty() {
             if let Ok(n) = cur.parse::<u64>() {
                 nums.push(n);
             }
-            cur.clear();
+        }
+        match nums.as_slice() {
+            [] => {}
+            [single] => intervals.push((*single, *single)),
+            [first, .., last] => {
+                let s = (*first).min(*last);
+                let e = (*first).max(*last);
+                intervals.push((s, e));
+            }
         }
     }
-    if !cur.is_empty() {
-        if let Ok(n) = cur.parse::<u64>() {
-            nums.push(n);
-        }
+
+    if intervals.is_empty() {
+        return (1, 1, strand, Vec::new());
     }
-    match nums.as_slice() {
-        [] => (1, 1, strand),
-        [single] => (*single, *single, strand),
-        [first, .., last] => (*first, *last, strand),
+
+    // If reverse-strand intervals were listed 5'->3' in descending genomic order
+    // (e.g. join(complement(500..600),complement(100..200))), normalize exon order ascending.
+    if strand == Strand::Reverse
+        && intervals.len() > 1
+        && intervals.windows(2).all(|w| w[0].0 > w[1].0)
+    {
+        intervals.sort_by_key(|(s, _)| *s);
     }
+
+    let first_s = intervals[0].0;
+    let last_e = intervals[intervals.len() - 1].1;
+    if intervals.len() == 1 || first_s <= last_e {
+        let min_s = intervals.iter().map(|(s, _)| *s).min().unwrap_or(first_s);
+        let max_e = intervals.iter().map(|(_, e)| *e).max().unwrap_or(last_e);
+        (min_s, max_e, strand, intervals)
+    } else {
+        // Origin-wrapping circular feature (e.g. join(16024..16569,1..576))
+        (first_s, last_e, strand, intervals)
+    }
+}
+
+pub fn parse_genbank_location(loc: &str) -> (u64, u64, Strand) {
+    let (s, e, strand, _) = parse_genbank_location_intervals(loc);
+    (s, e, strand)
 }
 
 pub fn parse_gff3_annotations(raw: &str, source_url: &str) -> Vec<AnnotationFeature> {
@@ -546,6 +619,7 @@ pub fn parse_gff3_annotations(raw: &str, source_url: &str) -> Vec<AnnotationFeat
             cytoband: None,
             note,
             qualifiers,
+            exons: vec![(start, end)],
             source_url: source_url.to_string(),
         });
     }
@@ -653,7 +727,40 @@ pub fn compute_kyte_doolittle_profile(protein_seq: &str, window: usize) -> Vec<f
     smoothed
 }
 
+/// NCBI translation table selector for 3-frame reading-frame translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GeneticCode {
+    /// NCBI Translation Table 1 (Standard Nuclear Code)
+    Standard,
+    /// NCBI Translation Table 2 (Vertebrate Mitochondrial Code: ATA=M, TGA=W, AGA/AGG=*)
+    VertebrateMitochondrial,
+}
+
+impl GeneticCode {
+    pub fn ncbi_table_id(&self) -> u8 {
+        match self {
+            GeneticCode::Standard => 1,
+            GeneticCode::VertebrateMitochondrial => 2,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            GeneticCode::Standard => "Standard (Table 1)",
+            GeneticCode::VertebrateMitochondrial => "Vert. Mito (Table 2)",
+        }
+    }
+}
+
 pub fn translate_dna_frame(dna: &str, frame_offset: usize) -> String {
+    translate_dna_frame_with_table(dna, frame_offset, GeneticCode::Standard)
+}
+
+pub fn translate_dna_frame_with_table(
+    dna: &str,
+    frame_offset: usize,
+    code: GeneticCode,
+) -> String {
     let clean: Vec<u8> = dna
         .bytes()
         .filter(|b| b.is_ascii_alphabetic())
@@ -672,7 +779,11 @@ pub fn translate_dna_frame(dna: &str, frame_offset: usize) -> String {
         let residue = match &clean[idx..idx + 3] {
             b"TTT" | b"TTC" => 'F',
             b"TTA" | b"TTG" | b"CTT" | b"CTC" | b"CTA" | b"CTG" => 'L',
-            b"ATT" | b"ATC" | b"ATA" => 'I',
+            b"ATT" | b"ATC" => 'I',
+            b"ATA" => match code {
+                GeneticCode::Standard => 'I',
+                GeneticCode::VertebrateMitochondrial => 'M',
+            },
             b"ATG" => 'M',
             b"GTT" | b"GTC" | b"GTA" | b"GTG" => 'V',
             b"TCT" | b"TCC" | b"TCA" | b"TCG" | b"AGT" | b"AGC" => 'S',
@@ -680,7 +791,11 @@ pub fn translate_dna_frame(dna: &str, frame_offset: usize) -> String {
             b"ACT" | b"ACC" | b"ACA" | b"ACG" => 'T',
             b"GCT" | b"GCC" | b"GCA" | b"GCG" => 'A',
             b"TAT" | b"TAC" => 'Y',
-            b"TAA" | b"TAG" | b"TGA" => '*',
+            b"TAA" | b"TAG" => '*',
+            b"TGA" => match code {
+                GeneticCode::Standard => '*',
+                GeneticCode::VertebrateMitochondrial => 'W',
+            },
             b"CAT" | b"CAC" => 'H',
             b"CAA" | b"CAG" => 'Q',
             b"AAT" | b"AAC" => 'N',
@@ -689,7 +804,11 @@ pub fn translate_dna_frame(dna: &str, frame_offset: usize) -> String {
             b"GAA" | b"GAG" => 'E',
             b"TGT" | b"TGC" => 'C',
             b"TGG" => 'W',
-            b"CGT" | b"CGC" | b"CGA" | b"CGG" | b"AGA" | b"AGG" => 'R',
+            b"CGT" | b"CGC" | b"CGA" | b"CGG" => 'R',
+            b"AGA" | b"AGG" => match code {
+                GeneticCode::Standard => 'R',
+                GeneticCode::VertebrateMitochondrial => '*',
+            },
             b"GGT" | b"GGC" | b"GGA" | b"GGG" => 'G',
             _ => 'X',
         };

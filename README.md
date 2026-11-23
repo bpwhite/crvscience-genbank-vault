@@ -1,57 +1,126 @@
-# GenBankVault (`ncbi-genome-vault` v1.1.0)
+# GenBankVault (`ncbi-genome-vault`)
 
-Native Rust NCBI 5-type gated search/downloader, **batch accession-list uploader**, **Multi-Select / Download-to-Set organizer**, interactive multi-scale genome & annotation workstation (`eframe`/`egui` `0.31` + `wgpu` `24.0`), genomic region sequence exporter, and offline SQLite WAL synchronization vault.
+**Safe-Rust NCBI 5-Gate Genomic Downloader, Batch Accession-List Organizer, SQLite WAL Vault & Interactive Multi-Scale Genome Viewer**
 
-- **Repository**: <https://github.com/bpwhite/crvscience-genbank-vault>
-- **CRV Science Network**: <https://crvscience.com/apps>
-- **Default Vault Storage**: User-local application data (`directories::ProjectDirs::from("com", "crvscience", "GenBankVault")`, e.g. `%LOCALAPPDATA%\crvscience\GenBankVault\data\genbank_vault.sqlite3` on Windows), overrideable at any time via `--vault-db <PATH>`.
+[![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
+[![Rust Safe Code](https://img.shields.io/badge/unsafe-forbidden%20in%20lib-teal.svg)](src/lib.rs)
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24451850-indigo.svg)](https://doi.org/10.5281/zenodo.24451850)
 
-## New in v1.1.0: Accession List Upload & Download-to-Set (`Search -> Select All -> Download to Set`)
+GenBankVault (`ncbi-genome-vault v1.1.0`) is a standalone, native Rust (`eframe`/`egui 0.31` + `wgpu 24.0` + `rusqlite 0.33` + `ureq 2.12`) bioinformatics workstation for querying NCBI Entrez & Datasets v2 across **5 mutually gated biological data modalities**, staging multi-select search results or batch accession lists directly into named SQLite Sets, exporting clean Multi-FASTA datasets, and inspecting chromosomes, circular replicons, nucleotide loci, and protein hydropathy architectures interactively.
 
-- **Upload NCBI Accession Lists (`import-list` & GUI Modal)**: Upload `.txt`, `.csv`, or `.tsv` accession lists (or paste multi-line/comma-separated accessions); automatically strips `#` comments and header rows, deduplicates accessions, infers each accession's 5-type gate (`NC_`, `NM_`, `NP_`/`YP_`, `GCF_`), and stages them for batch download.
-- **Multi-Select, Select All & Download to Named Sets**: Select individual search hits or click **Select All**, name a target **Set** (auto-suggested from your query such as `"Homo sapiens COX1"` or your uploaded filename), and batch-download all selected records directly into SQLite WAL `vault_sets` + `vault_set_members` with one-click **Set Multi-FASTA export**.
+---
 
-## Build, Run & Test Locally
+## 5-Gate Biological Architecture
+
+Every query and accession in GenBankVault routes through an explicit modality gate so viral, mitochondrial, plasmid, chromosomal, transcript, and protein records render in the exact scientific coordinate system required:
+
+| Shortcut | Gate (`NcbiDataType`) | Upstream NCBI Endpoint | Interactive Viewer Mode | Canonical Seed Examples |
+| :---: | :--- | :--- | :--- | :--- |
+| `1` | **Nucleotide** | Entrez `nuccore` (`gbwithparts`) | Linear Nucleotide & 3-Frame Track + Window GC% | `NC_012920.1_COX1`, `NM_000546.6` (`TP53`) |
+| `2` | **Protein** | Entrez `protein` (`gp` / GenPept) | Protein Domain, Site Pins & Kyte-Doolittle (`+1.6` TM) | `YP_003024028.1` (`COX1`), `NP_000537.3` (`p53`) |
+| `3` | **Circular Genome** | `nuccore` (`circular[Topology]`) / Datasets v2 | Concentric Circular Genome, `0 bp / ori` & GC-Skew Ring | `NC_012920.1` (`rCRS`), `NC_000909.1`, `NC_013967.1` |
+| `4` | **Linear Chromosome** | `datasets_genome` + `nuccore` (`slen`-clamped) | Chromosome Ideogram & Dynamic Ortholog Synteny Map | `NC_000001.11` (`GRCh38.p14` Chr 1) |
+| `5` | **Linear Genome** | NCBI Datasets v2 (`assembly` + `sequence_reports`) | Multi-Chromosome Karyotype Map (GC% & Centromeres) | `GCF_000001405.40` (Human), `GCF_000146045.2` (Yeast) |
+
+---
+
+## Key Capabilities & Scientific Accuracy
+
+- **Non-Blocking Async NCBI Network Pipeline**: Live `Search & Stage`, `Download Selected to Set`, `Sync Queue Now`, and `Fetch Live Region` (`efetch seq_start/seq_stop`) run on background worker threads over `mpsc::channel` with live progress bars and one-click `Cancel` so the 60 FPS GUI never freezes.
+- **Full SQLite WAL Vault & Set CRUD**: Instant `0 ms` seeded offline startup across 10 reference records and 2 Sets (`"Homo sapiens COX1"`, `"Archaea Reference Replicons"`), plus interactive **Rename Set**, **Delete Set**, **Remove Member from Set (`-Set`)**, **Delete Record (`Del`)**, portable `OfflineVaultBundle` JSON **Export/Import**, and runtime `NCBI_API_KEY` switching (`3 req/s` anonymous -> `10 req/s` authenticated).
+- **GenBank & GFF3 Parser Integrity**:
+  - Multi-line `DEFINITION` continuation parsing and wrapped multi-line `join(...)` / `complement(join(...))` exon interval preservation (`AnnotationFeature::exons`).
+  - `source` feature `db_xref="taxon:<id>"` extraction across mid-file, pre-`ORIGIN`, and EOF boundary cases without polluting biological annotations.
+  - Automated circular replicon accession detection for RefSeq `NZ_CP*` and INSDC `CP[0-9]*` accessions alongside mitochondrial/archaeal/phage baselines.
+- **Genetic Codes (`Table 1` & `Table 2`)**: 3-frame protein translation (`+1`, `+2`, `+3`) via `translate_dna_frame_with_table` supporting both `GeneticCode::Standard` (Table 1) and `GeneticCode::VertebrateMitochondrial` (Table 2: `ATA -> M`, `TGA -> W`, `AGA/AGG -> *`).
+- **Circular Origin-Wrap, Reverse-Strand & GFF3 Accuracy**:
+  - `ExportFormat::GenBankSlice` accurately remaps both circular origin-wrapping slices (`start > end`, merging features across the `N -> 1` seam) and `Strand::Reverse` slices (`pos' = L - pos + 1`, inverting feature strands and exon order).
+  - `ExportFormat::Gff3` aligns `##sequence-region` and `##FASTA` sequence headers identically to GFF3 column 1 (`seqid`).
+  - `build_multifasta_report` preserves `ambig_count == 0` and `gc_percent == None` for uncached metadata-only records (`rec.sequence.is_empty()`) without injecting synthetic `NNNNNNNNNN` bases into QA counts.
+- **Dynamic Chromosome & Viewer Fidelity**:
+  - `LinearChromosome` live fetches clamp `seq_start..seq_stop` against upstream NCBI Entrez `slen` lengths; unknown centromere coordinates from Datasets v2 remain `None` instead of fabricated midpoints (`length / 2`).
+  - Nucleotide GC% traces align strictly with the active `[win_s..win_e]` zoom window with `0% / 50% / 100%` grid ticks; circular maps add directional 3' arrowheads, kb rulers, `0 bp / ori` marks, ring legends, and radial label deconfliction; karyotype pins center dynamically on chromosome bars; protein views add pin labels and the `+1.6` Kyte-Doolittle transmembrane (TM) threshold line.
+
+---
+
+## Interactive Controls & Keyboard Shortcuts
+
+Text-editing boxes and modal dialogs guard all global single-key shortcuts via `!ctx.wants_keyboard_input()`.
+
+| Control / Key | Action | Scope |
+| :--- | :--- | :--- |
+| `Ctrl+F` | Focus the NCBI search bar | Main Window (modals closed) |
+| `1` – `5` | Switch active modality gate (`Nucleotide` -> `Linear Genome`) & jump to matching cached record | Single Record Viewer |
+| `M` | Toggle between **Single Record Viewer** and **Set Multi-FASTA View** | Main Workspace |
+| `+` / `=` | Zoom in (`1.45x`, up to `250x`) | Record Viewer Canvas |
+| `-` | Zoom out (`1 / 1.45x`, down to `1.0x`) | Record Viewer Canvas |
+| `0` | Reset zoom (`1.0x`), pan (`0.5`), and circular rotation (`-pi/2`) | Record Viewer Canvas |
+| `Mouse Wheel` | Smooth zoom centered on current locus window | Record Viewer Canvas |
+| `Left Drag` | Pan linear genome/chromosome/nucleotide/protein window or rotate circular ring | Record Viewer Canvas |
+| `Left Click` | Select gene, exon group, cytoband, ortholog ribbon, chromosome bar, or site pin into Inspector | Record Viewer Canvas |
+| `Hover` | Live coordinate crosshair & entity telemetry tooltip (bp/aa, GC%, KD score, feature bounds) | Record Viewer Canvas |
+| `F1` / `Esc` | Toggle About / Close open modal dialogs | Global |
+
+---
+
+## CLI Usage & Flags
+
+Global options apply before subcommands:
+
+| Global Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--vault-db <PATH>` | OS local app data `genbank_vault.sqlite3` | Custom path to SQLite WAL database |
+| `--api-key <KEY>` | `NCBI_API_KEY` env var (optional) | NCBI Entrez / Datasets v2 API key (`10 req/s` vs `3 req/s`) |
+| `--headless-screenshot <PATH>` | *(none)* | Render a `1600x1000` offscreen `wgpu` PNG and exit |
+| `--screenshot-view <1\|2\|3>` | `1` | Headless preset: `1` Linear Chr 1, `2` Circular rCRS Mitogenome, `3` Set Multi-FASTA |
+
+### Subcommands
 
 ```bash
-# Run the automated test suite (5-gate routing, accession-list parser, Download-to-Set, circular wrap)
-cargo test
+# Launch native eframe/wgpu workstation
+ncbi-genome-vault gui
 
-# Launch the native wgpu + egui desktop workstation
-cargo run --release
+# Gated natural-language search (offline or live) & Download All into a named Set
+ncbi-genome-vault search "homo sapiens COX1" --offline --download-all --to-set "Homo sapiens COX1"
 
-# Search -> Select All -> Download to Set (CLI)
-cargo run --release -- search "homo sapiens COX1" --download-all --to-set "Homo sapiens COX1"
+# Batch import an accession list (.txt / .csv / .tsv) into a Set
+ncbi-genome-vault import-list sample_cox1_accessions.txt --set "COX1 Panel" --offline
 
-# Import a file of NCBI accessions directly into a named Set
-cargo run --release -- import-list accessions.txt --set "My Batch Set"
+# List Sets or export a wrapped / filtered Set Multi-FASTA
+ncbi-genome-vault sets
+ncbi-genome-vault sets --export-fasta "Homo sapiens COX1" --output cox1.fasta --wrap 60 --header-style accession --alphabet nucleotide
 
-# Use an explicit SQLite WAL database path instead of the user-local default
-cargo run --release -- --vault-db /tmp/custom_vault.sqlite3 sets
+# Direct gated accession fetch pinned to SQLite
+ncbi-genome-vault download NC_012920.1 --gate circular-genome --to-set "Mitogenomes"
 
-# List saved Sets or export an entire Set as a multi-record FASTA file
-cargo run --release -- sets
-cargo run --release -- sets --export-fasta "Homo sapiens COX1" --output homo_sapiens_cox1_set.fasta
+# Extract FASTA, GenBank Slice, or GFF3 region (supports circular origin wrap & reverse complement)
+ncbi-genome-vault export-region NC_012920.1 --start 16550 --end 20 --format genbank --reverse-complement
+
+# Process offline sync queue and/or import/export portable OfflineVaultBundle JSON
+ncbi-genome-vault sync --export-bundle vault_backup.json
 ```
 
-## 5 Gated NCBI Modalities & Dedicated Viewers
+---
 
-| Gate (`NcbiDataType`) | Primary NCBI Endpoints | Dedicated Interactive Viewer | Example Query |
-| :--- | :--- | :--- | :--- |
-| **Nucleotide** (`nucleotide`) | [Entrez E-utilities (`db=nuccore`)](https://www.ncbi.nlm.nih.gov/books/NBK25497/) | Linear multi-track UTR/CDS/barcode map, GC% curve & 3-frame codon/AA strip | `"homo sapiens COX1"` ([MT-CO1 GTR 4512](https://www.ncbi.nlm.nih.gov/gtr/genes/4512)) |
-| **Protein** (`protein`) | [Entrez E-utilities (`db=protein` / GenPept)](https://www.ncbi.nlm.nih.gov/books/NBK25500/) | Folded domain pills, ClinVar/UniProt site pins & Kyte-Doolittle hydropathy | `"YP_003024028.1"` ([UniProt P00395](https://www.uniprot.org/uniprotkb/P00395/entry)) |
-| **Circular Genome** (`circular_genome`) | [NCBI Datasets v2 Genome](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/reference-docs/data-packages/genome/) + `circular[Topology]` | Concentric CGView-style +/- CDS rings, `oriC`/D-loop arcs & inner GC-skew ring | `"archaea genomes"` ([ASM9166v1](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000091665)) |
-| **Linear Chromosome** (`linear_chromosome`) | [NCBI Datasets v2 Gene Orthologs](https://swastik.codes/marketplace/ncbi-nih/ncbi-datasets-api/) + `nuccore` | Cytogenetic Giemsa ideogram, zoomed locus track & comparative ortholog synteny ribbons | `"primates chromosome 1 human orthologs"` ([mPanTro3](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_028858775.2/)) |
-| **Linear Genome** (`linear_genome`) | [NCBI Datasets v2 Assembly Sequence Reports](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000001405.40/) | Scaled whole-genome karyotype map of chromosomes with centromeres & drill-down | `"human genome map"` ([GRCh38.p14](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000001405.40/)) |
+## Build & Verification
 
-## Validation, Screenshots & Preprints
+Run Cargo with bounded build parallelism:
 
-- **Automated Test Suite**: `cargo test --all-targets` (`7/7` integration tests passing across strict FASTA/CSV/TSV ingestion, 5-gate routing, circular coordinate slicing, offline SQLite WAL persistence, `Set Multi-FASTA View` structured exports, and deterministic Multi-FASTA composition).
-- **Validation Artifacts**: See [validation/genbank_vault_validation_summary.json](validation/genbank_vault_validation_summary.json) and the three `1600×1000` headless `wgpu` captures under `validation/` (including the live **Set Multi-FASTA View** panel).
-- **Companion Preprints**: See [`Preprints/`](Preprints/README.md) (`APP-PREPRINT-24`, Zenodo Concept DOI [`10.5281/zenodo.24451850`](https://doi.org/10.5281/zenodo.24451850), and [Figshare Mirror](https://figshare.com/articles/preprint/GenBankVault_Safe-Rust_NCBI_Five-Gate_Genomic_Downloader_Multi-FASTA_Set_Organizer_and_Offline_SQLite_Synchronization_Workstation/35086387)) plus structured citation metadata in [`CITATION.cff`](CITATION.cff).
+```powershell
+$env:CARGO_BUILD_JOBS='4'
+cargo test --all-targets
+```
 
-## License
+### Observed Validation Metrics (`v1.1.0`)
 
-Copyright (C) 2026 CRV Science Network (<https://crvscience.com>).
-Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) for full terms.
+- **Test Suite (`cargo test --all-targets`)**: `12 passed; 0 failed` (`tests/integration_tests.rs`: 12 integration tests covering 5-gate routing, accession parsing, multi-line GenBank & GFF3 parsing, `GeneticCode::VertebrateMitochondrial` Table 2 translation `ATGATATGATAA -> MMW*`, `NZ_CP`/`CP` circular gate inference, circular origin-wrap + reverse-strand `GenBankSlice` coordinate flipping, GFF3 `##FASTA` seqid alignment, empty-sequence Multi-FASTA zero `ambig_count`, ESearch `OR` grouping parentheses, chromosome fetch window clamping, and full SQLite Set/Record CRUD).
+- **Safety Posture**: `#![forbid(unsafe_code)]` enforced across library (`src/lib.rs`, all 9 library modules) and integration tests (`tests/integration_tests.rs`); `#![deny(unsafe_code)]` in `src/main.rs` with a single scoped `#[allow(unsafe_code)]` for Windows parent-console attachment on CLI invocations.
+- **Provenance & Checksums**: Every cached `VaultRecord` tracks canonical NCBI/UniProt URLs and a SHA-256 digest over `(accession, sequence, annotation_count)`.
 
+---
+
+## Citation & License
+
+- **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE) and [CITATION.cff](CITATION.cff).
+- **Preprint ID**: `APP-PREPRINT-24` — *GenBankVault: Safe-Rust NCBI Five-Gate Genomic Downloader, Multi-FASTA Set Organizer, and Offline SQLite Synchronization Workstation* ([DOI: 10.5281/zenodo.24451850](https://doi.org/10.5281/zenodo.24451850)).
+- **Further Documentation**: [User Guide](docs/USER_GUIDE.md) | [Scientific Methods](docs/SCIENTIFIC_METHODS.md)

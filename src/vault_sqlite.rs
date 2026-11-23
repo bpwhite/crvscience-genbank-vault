@@ -623,4 +623,92 @@ impl SqliteGenomeVault {
         }
         Ok(count)
     }
+
+    pub fn delete_set(&self, set_name: &str) -> Result<usize, String> {
+        let trimmed = set_name.trim();
+        let id_opt: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM vault_sets WHERE lower(name) = lower(?1)",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(set_id) = id_opt else {
+            return Ok(0);
+        };
+        let _ = self
+            .conn
+            .execute("DELETE FROM vault_set_members WHERE set_id = ?1", params![set_id]);
+        self.conn
+            .execute("DELETE FROM vault_sets WHERE id = ?1", params![set_id])
+            .map_err(|e| format!("Failed deleting Set '{}': {}", trimmed, e))
+    }
+
+    pub fn rename_set(&self, old_name: &str, new_name: &str) -> Result<RecordSet, String> {
+        let old_trim = old_name.trim();
+        let new_trim = new_name.trim();
+        if new_trim.is_empty() {
+            return Err("New Set name cannot be empty.".to_string());
+        }
+        let existing = self
+            .get_set_by_name(old_trim)?
+            .ok_or_else(|| format!("Set '{}' not found.", old_trim))?;
+        if !old_trim.eq_ignore_ascii_case(new_trim) && self.get_set_by_name(new_trim)?.is_some() {
+            return Err(format!("A Set named '{}' already exists.", new_trim));
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "UPDATE vault_sets SET name = ?1, updated_at_utc = ?2 WHERE id = ?3",
+                params![new_trim, now, existing.id],
+            )
+            .map_err(|e| format!("Failed renaming Set '{}': {}", old_trim, e))?;
+        self.get_set_by_name(new_trim)?
+            .ok_or_else(|| format!("Renamed Set '{}' could not be reloaded.", new_trim))
+    }
+
+    pub fn remove_member_from_set(&self, set_name: &str, accession: &str) -> Result<usize, String> {
+        let Some(set) = self.get_set_by_name(set_name)? else {
+            return Err(format!("Set '{}' not found.", set_name));
+        };
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM vault_set_members WHERE set_id = ?1 AND accession = ?2",
+                params![set.id, accession.trim()],
+            )
+            .map_err(|e| format!("Failed removing member '{}': {}", accession, e))?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = self.conn.execute(
+            "UPDATE vault_sets SET updated_at_utc = ?1 WHERE id = ?2",
+            params![now, set.id],
+        );
+        Ok(deleted)
+    }
+
+    pub fn delete_record(&self, accession: &str) -> Result<usize, String> {
+        let acc = accession.trim();
+        let _ = self
+            .conn
+            .execute("DELETE FROM vault_set_members WHERE accession = ?1", params![acc]);
+        self.conn
+            .execute("DELETE FROM vault_records WHERE accession = ?1", params![acc])
+            .map_err(|e| format!("Failed deleting record '{}': {}", acc, e))
+    }
+
+    pub fn mark_sync_job_status(
+        &self,
+        job_id: i64,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE sync_queue SET status = ?2, last_error = ?3 WHERE id = ?1",
+                params![job_id, status, last_error],
+            )
+            .map_err(|e| format!("Failed updating sync job {}: {}", job_id, e))?;
+        Ok(())
+    }
 }

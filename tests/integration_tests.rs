@@ -16,14 +16,17 @@
 #![forbid(unsafe_code)]
 
 use ncbi_genome_vault::exporter::{
-    export_region, wrap_fasta_sequence, MultiFastaAlphabetFilter, MultiFastaHeaderStyle,
-    MultiFastaOptions,
+    build_multifasta_report, export_region, wrap_fasta_sequence, MultiFastaAlphabetFilter,
+    MultiFastaHeaderStyle, MultiFastaOptions,
 };
 use ncbi_genome_vault::icon::app_egui_icon;
-use ncbi_genome_vault::models::{ExportFormat, NcbiDataType, ParsedAccessionEntry, Strand};
-use ncbi_genome_vault::ncbi_client::NcbiHarvester;
+use ncbi_genome_vault::models::{
+    AnnotationFeature, ExportFormat, NcbiDataType, ParsedAccessionEntry, Strand,
+};
+use ncbi_genome_vault::ncbi_client::{clamp_chromosome_fetch_window, NcbiHarvester};
 use ncbi_genome_vault::parsers::{
-    parse_accession_list, parse_genbank_flatfile, parse_gff3_annotations, translate_dna_frame,
+    infer_gate_for_accession, parse_accession_list, parse_genbank_flatfile,
+    parse_gff3_annotations, translate_dna_frame, translate_dna_frame_with_table, GeneticCode,
 };
 use ncbi_genome_vault::query_router::{route_search_query, validate_record_against_gate};
 use ncbi_genome_vault::seed_catalog::{build_verified_seed_catalog, build_verified_seed_sets};
@@ -269,4 +272,226 @@ fn test_icon_and_multifasta_wrap_edge_cases() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0].len(), 60);
     assert_eq!(lines[1].len(), 60);
+}
+
+#[test]
+fn test_vertebrate_mitochondrial_translation_and_multiline_genbank() {
+    assert_eq!(
+        translate_dna_frame_with_table("ATGATATGATAA", 0, GeneticCode::VertebrateMitochondrial),
+        "MMW*"
+    );
+    assert_eq!(
+        translate_dna_frame_with_table("AGAAGG", 0, GeneticCode::VertebrateMitochondrial),
+        "**"
+    );
+    assert_eq!(
+        translate_dna_frame_with_table("ATGATATGATAA", 0, GeneticCode::Standard),
+        "MI**"
+    );
+
+    assert_eq!(
+        infer_gate_for_accession("NZ_CP012345.1"),
+        NcbiDataType::CircularGenome
+    );
+    assert_eq!(
+        infer_gate_for_accession("CP009876.1"),
+        NcbiDataType::CircularGenome
+    );
+
+    let gb = "\
+LOCUS       NZ_CP012345               42 bp    DNA     circular BCT 22-NOV-2026
+DEFINITION  Homo sapiens synthetic multi-line test locus,
+            complete mitochondrial-style replicon.
+ACCESSION   NZ_CP012345
+VERSION     NZ_CP012345.1
+SOURCE      Homo sapiens
+  ORGANISM  Homo sapiens
+FEATURES             Location/Qualifiers
+     CDS             join(5..14,
+                     25..36)
+                     /gene=\"SYNTH1\"
+                     /transl_table=2
+     source          1..42
+                     /organism=\"Homo sapiens\"
+                     /db_xref=\"taxon:9606\"
+ORIGIN
+        1 atgatatgat aaacgtacgt acgtacgtac gtacgtacgt ac
+//
+";
+    let rec = parse_genbank_flatfile(gb, NcbiDataType::Nucleotide, "https://www.ncbi.nlm.nih.gov/nuccore/NZ_CP012345.1")
+        .expect("parse multiline genbank");
+    assert_eq!(
+        rec.title,
+        "Homo sapiens synthetic multi-line test locus, complete mitochondrial-style replicon."
+    );
+    assert_eq!(rec.tax_id, 9606);
+    assert!(rec.topology_circular);
+    assert_eq!(rec.annotations.len(), 1, "source feature must not pollute annotations");
+    assert_eq!(rec.annotations[0].symbol, "SYNTH1");
+    assert_eq!(rec.annotations[0].exons, vec![(5, 14), (25, 36)]);
+    assert_eq!(rec.annotations[0].start, 5);
+    assert_eq!(rec.annotations[0].end, 36);
+}
+
+#[test]
+fn test_circular_origin_wrap_reverse_strand_genbank_slice_and_gff3_seqid() {
+    let cat = build_verified_seed_catalog();
+    let mut mito = cat
+        .into_iter()
+        .find(|r| r.accession == "NC_012920.1")
+        .expect("NC_012920.1 seeded");
+
+    mito.annotations.push(AnnotationFeature {
+        id: "post_origin_marker".into(),
+        feature_type: "misc_feature".into(),
+        symbol: "POST5".into(),
+        product: "Post-origin marker 5..15".into(),
+        start: 5,
+        end: 15,
+        strand: Strand::Forward,
+        chromosome: Some("MT".into()),
+        locus_tag: None,
+        gene_id: None,
+        protein_accession: None,
+        cytoband: None,
+        note: String::new(),
+        qualifiers: Vec::new(),
+        exons: vec![(5, 15)],
+        source_url: mito.source_url.clone(),
+    });
+
+    let fwd_slice = export_region(
+        &mito,
+        Some("MT".into()),
+        16_550,
+        20,
+        Strand::Forward,
+        ExportFormat::GenBankSlice,
+    )
+    .expect("forward circular wrap GenBankSlice");
+    assert!(
+        fwd_slice.payload.contains("1..40"),
+        "expected merged origin-wrapping MT-CR interval 1..40 in:\n{}",
+        fwd_slice.payload
+    );
+    assert!(
+        fwd_slice.payload.contains("25..35"),
+        "expected post-origin feature 5..15 remapped to 25..35 in:\n{}",
+        fwd_slice.payload
+    );
+
+    let rev_slice = export_region(
+        &mito,
+        Some("MT".into()),
+        16_550,
+        20,
+        Strand::Reverse,
+        ExportFormat::GenBankSlice,
+    )
+    .expect("reverse circular wrap GenBankSlice");
+    assert!(
+        rev_slice.payload.contains("complement(6..16)"),
+        "expected reverse-strand post-origin feature 25..35 flipped to complement(6..16) in:\n{}",
+        rev_slice.payload
+    );
+
+    let gff_slice = export_region(
+        &mito,
+        Some("MT".into()),
+        16_550,
+        20,
+        Strand::Forward,
+        ExportFormat::Gff3,
+    )
+    .expect("GFF3 seqid match with chromosome=MT");
+    assert!(gff_slice.payload.contains("##sequence-region MT 16550 20"));
+    assert!(gff_slice.payload.contains("MT\tGenBankVault\t"));
+    assert!(gff_slice.payload.contains("##FASTA\n>MT "));
+
+    let gff_acc = export_region(
+        &mito,
+        None,
+        5_900,
+        7_450,
+        Strand::Forward,
+        ExportFormat::Gff3,
+    )
+    .expect("GFF3 seqid match with accession");
+    assert!(gff_acc.payload.contains("##sequence-region NC_012920.1 5900 7450"));
+    assert!(gff_acc.payload.contains("NC_012920.1\tGenBankVault\t"));
+    assert!(gff_acc.payload.contains("##FASTA\n>NC_012920.1 "));
+}
+
+#[test]
+fn test_multifasta_empty_sequence_reports_zero_ambiguous_bases() {
+    let cat = build_verified_seed_catalog();
+    let genome_map = cat
+        .into_iter()
+        .find(|r| r.sequence.is_empty())
+        .expect("seeded LinearGenome with empty cached sequence");
+
+    let report = build_multifasta_report("Empty Seq QA", &[genome_map], &MultiFastaOptions::default());
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].cached_seq_len, 0);
+    assert_eq!(report.entries[0].ambig_count, 0);
+    assert!(report.entries[0].gc_percent.is_none());
+    assert!(report.entries[0].raw_sequence.is_empty());
+}
+
+#[test]
+fn test_query_router_or_parens_and_chromosome_window_clamp() {
+    let routed = route_search_query("TP53", Some(NcbiDataType::Nucleotide));
+    assert!(
+        routed.esearch_term.starts_with("((") && routed.esearch_term.contains(") OR (("),
+        "expected grouped OR clauses in ESearch term: {}",
+        routed.esearch_term
+    );
+
+    assert_eq!(
+        clamp_chromosome_fetch_window(Some(248_956_422), None),
+        Some((11_780_000, 11_830_000))
+    );
+    assert_eq!(
+        clamp_chromosome_fetch_window(Some(230_218), None),
+        Some((90_109, 140_109))
+    );
+    assert_eq!(
+        clamp_chromosome_fetch_window(Some(150_000), Some((11_780_000, 11_830_000))),
+        Some((100_000, 150_000))
+    );
+    assert_eq!(
+        clamp_chromosome_fetch_window(Some(45_000), None),
+        Some((1, 45_000))
+    );
+}
+
+#[test]
+fn test_sqlite_vault_set_and_record_crud() {
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+
+    let renamed = vault
+        .rename_set("Homo sapiens COX1", "Human COX1 Panel")
+        .expect("rename_set");
+    assert_eq!(renamed.name, "Human COX1 Panel");
+    assert!(vault.get_set_by_name("Homo sapiens COX1").unwrap().is_none());
+    assert_eq!(renamed.member_accessions.len(), 3);
+
+    let removed = vault
+        .remove_member_from_set("Human COX1 Panel", "YP_003024028.1")
+        .expect("remove_member_from_set");
+    assert_eq!(removed, 1);
+    let after_rem = vault.get_set_by_name("Human COX1 Panel").unwrap().unwrap();
+    assert_eq!(after_rem.member_accessions.len(), 2);
+    assert!(vault.get_record("YP_003024028.1").unwrap().is_some());
+
+    let deleted_set = vault.delete_set("Human COX1 Panel").expect("delete_set");
+    assert_eq!(deleted_set, 1);
+    assert!(vault.get_set_by_name("Human COX1 Panel").unwrap().is_none());
+
+    let deleted_rec = vault.delete_record("YP_003024028.1").expect("delete_record");
+    assert_eq!(deleted_rec, 1);
+    assert!(vault.get_record("YP_003024028.1").unwrap().is_none());
 }

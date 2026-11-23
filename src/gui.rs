@@ -16,17 +16,17 @@
 #![forbid(unsafe_code)]
 
 use crate::exporter::{
-    build_multifasta_report, export_region, MultiFastaAlphabetFilter, MultiFastaHeaderStyle,
-    MultiFastaOptions, MultiFastaReport,
+    build_multifasta_report, export_region, wrap_fasta_sequence, MultiFastaAlphabetFilter,
+    MultiFastaHeaderStyle, MultiFastaOptions, MultiFastaReport,
 };
 use crate::models::{
-    AnnotationFeature, ChromosomeSummary, ExportFormat, NcbiDataType, OrthologSyntenyLink,
-    ParsedAccessionEntry, RecordSet, Strand, VaultRecord,
+    AnnotationFeature, ChromosomeSummary, ExportFormat, NcbiDataType, OfflineVaultBundle,
+    OrthologSyntenyLink, ParsedAccessionEntry, RecordSet, Strand, SyncQueueJob, VaultRecord,
 };
 use crate::ncbi_client::{NcbiHarvester, NcbiSearchHit};
 use crate::parsers::{
     compute_gc_skew_windows, compute_kyte_doolittle_profile, parse_accession_list,
-    translate_dna_frame,
+    translate_dna_frame_with_table, GeneticCode,
 };
 use crate::query_router::route_search_query;
 use crate::vault_sqlite::SqliteGenomeVault;
@@ -36,6 +36,9 @@ use egui::{
 use std::collections::HashSet;
 use std::f32::consts::TAU;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CentralViewMode {
@@ -151,6 +154,69 @@ pub enum InspectorTarget {
     Chromosome(ChromosomeSummary),
 }
 
+struct ActiveNetworkJob {
+    id: u64,
+    label: String,
+    completed: usize,
+    total: usize,
+    detail: String,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+enum WorkerMessage {
+    Progress {
+        job_id: u64,
+        completed: usize,
+        total: usize,
+        detail: String,
+    },
+    SearchFinished {
+        job_id: u64,
+        query: String,
+        gate: NcbiDataType,
+        target_set_name: String,
+        result: Result<Vec<NcbiSearchHit>, String>,
+    },
+    DownloadToSetFinished {
+        job_id: u64,
+        set_name: String,
+        query_origin: String,
+        cached_accessions: Vec<String>,
+        downloaded_records: Vec<VaultRecord>,
+        failed_entries: Vec<(String, NcbiDataType, String)>,
+        cancelled: bool,
+    },
+    SyncFinished {
+        job_id: u64,
+        outcomes: Vec<(i64, Option<String>, String, Result<Vec<VaultRecord>, String>)>,
+        cancelled: bool,
+    },
+    LiveRegionFinished {
+        job_id: u64,
+        accession: String,
+        start: u64,
+        end: u64,
+        strand: Strand,
+        result: Result<String, String>,
+    },
+}
+
+fn infer_genetic_code(rec: &VaultRecord) -> GeneticCode {
+    if rec.accession.contains("NC_012920")
+        || rec.title.to_ascii_lowercase().contains("mitochondri")
+        || rec.annotations.iter().any(|a| {
+            a.chromosome.as_deref() == Some("MT")
+                || a.qualifiers
+                    .iter()
+                    .any(|(k, v)| k == "transl_table" && v == "2")
+        })
+    {
+        GeneticCode::VertebrateMitochondrial
+    } else {
+        GeneticCode::Standard
+    }
+}
+
 pub struct GenomeVaultApp {
     vault: SqliteGenomeVault,
     harvester: NcbiHarvester,
@@ -158,12 +224,14 @@ pub struct GenomeVaultApp {
     auto_route_gate: bool,
     active_gate: NcbiDataType,
     search_query: String,
+    search_box_focus_requested: bool,
     route_banner: String,
     status_toast: String,
 
     cached_records: Vec<VaultRecord>,
     sets: Vec<RecordSet>,
     active_set_filter: Option<String>,
+    set_rename_input: String,
 
     // Search hits + uploaded accession list staging & multi-select -> Download to Set
     live_hits: Vec<NcbiSearchHit>,
@@ -172,6 +240,10 @@ pub struct GenomeVaultApp {
     show_accession_upload_modal: bool,
     accession_list_text: String,
     accession_file_path: String,
+    show_import_bundle_modal: bool,
+    import_bundle_path: String,
+    show_settings_modal: bool,
+    api_key_input: String,
 
     active_record: Option<VaultRecord>,
     selected_target: Option<InspectorTarget>,
@@ -179,6 +251,7 @@ pub struct GenomeVaultApp {
     zoom: f32,
     pan_norm: f32,
     circular_angle_rad: f32,
+    genetic_code: GeneticCode,
 
     export_start: u64,
     export_end: u64,
@@ -194,6 +267,11 @@ pub struct GenomeVaultApp {
     cached_multifasta: Option<MultiFastaReport>,
     multifasta_dirty: bool,
     pub show_about_window: bool,
+
+    active_network_job: Option<ActiveNetworkJob>,
+    next_job_id: u64,
+    worker_tx: mpsc::Sender<WorkerMessage>,
+    worker_rx: mpsc::Receiver<WorkerMessage>,
 }
 
 impl GenomeVaultApp {
@@ -209,6 +287,10 @@ impl GenomeVaultApp {
             .as_ref()
             .map(|r| r.data_type)
             .unwrap_or(NcbiDataType::LinearChromosome);
+        let initial_code = initial_rec
+            .as_ref()
+            .map(infer_genetic_code)
+            .unwrap_or(GeneticCode::Standard);
         let initial_sel = initial_rec
             .as_ref()
             .and_then(|r| r.annotations.first().cloned())
@@ -217,30 +299,40 @@ impl GenomeVaultApp {
             .as_ref()
             .and_then(|r| r.annotations.first().map(|a| (a.start, a.end.min(a.start + 600))))
             .unwrap_or((1, 250));
+        let harvester = NcbiHarvester::new(api_key);
+        let api_key_input = harvester.current_api_key().unwrap_or("").to_string();
+        let (worker_tx, worker_rx) = mpsc::channel();
 
         let mut app = Self {
             vault,
-            harvester: NcbiHarvester::new(api_key),
+            harvester,
             offline_mode: false,
             auto_route_gate: true,
             active_gate: initial_gate,
             search_query: "homo sapiens COX1".to_string(),
+            search_box_focus_requested: false,
             route_banner: "Ready — 5-gate NCBI router, Accession List Importer & Download-to-Set SQLite Vault initialized.".to_string(),
             status_toast: String::new(),
             cached_records,
             sets,
             active_set_filter: None,
+            set_rename_input: String::new(),
             live_hits: Vec::new(),
             selected_accessions: HashSet::new(),
             target_set_name: "Homo sapiens COX1".to_string(),
             show_accession_upload_modal: false,
             accession_list_text: "# Paste or load NCBI accessions (one per line, CSV, or whitespace-separated)\nNC_012920.1_COX1\nYP_003024028.1\nNC_012920.1\nNM_000546.6\nNP_000537.3".to_string(),
             accession_file_path: "accessions.txt".to_string(),
+            show_import_bundle_modal: false,
+            import_bundle_path: "genbank_vault_bundle.json".to_string(),
+            show_settings_modal: false,
+            api_key_input,
             active_record: initial_rec,
             selected_target: initial_sel,
             zoom: 1.0,
             pan_norm: 0.5,
             circular_angle_rad: -std::f32::consts::FRAC_PI_2,
+            genetic_code: initial_code,
             export_start: es,
             export_end: ee,
             export_strand: Strand::Forward,
@@ -255,6 +347,10 @@ impl GenomeVaultApp {
             cached_multifasta: None,
             multifasta_dirty: true,
             show_about_window: false,
+            active_network_job: None,
+            next_job_id: 0,
+            worker_tx,
+            worker_rx,
         };
         app.refresh_export_preview();
         app
@@ -268,8 +364,267 @@ impl GenomeVaultApp {
 
     fn set_active_set_filter(&mut self, filter: Option<String>) {
         self.active_set_filter = filter;
+        self.set_rename_input = self.active_set_filter.clone().unwrap_or_default();
         self.multifasta_export_path = sanitize_set_filename(self.active_set_filter.as_deref());
         self.multifasta_dirty = true;
+    }
+
+    fn start_network_job(
+        &mut self,
+        label: impl Into<String>,
+        total: usize,
+        detail: impl Into<String>,
+    ) -> (u64, Arc<AtomicBool>, mpsc::Sender<WorkerMessage>, Option<String>) {
+        if let Some(prev) = self.active_network_job.take() {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        let id = self.next_job_id;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.active_network_job = Some(ActiveNetworkJob {
+            id,
+            label: label.into(),
+            completed: 0,
+            total: total.max(1),
+            detail: detail.into(),
+            cancel_flag: cancel_flag.clone(),
+        });
+        (
+            id,
+            cancel_flag,
+            self.worker_tx.clone(),
+            self.harvester.current_api_key().map(str::to_string),
+        )
+    }
+
+    fn poll_worker_messages(&mut self) {
+        while let Ok(msg) = self.worker_rx.try_recv() {
+            match msg {
+                WorkerMessage::Progress {
+                    job_id,
+                    completed,
+                    total,
+                    detail,
+                } => {
+                    if let Some(active) = self.active_network_job.as_mut() {
+                        if active.id == job_id {
+                            active.completed = completed;
+                            active.total = total.max(1);
+                            active.detail = detail;
+                        }
+                    }
+                }
+                WorkerMessage::SearchFinished {
+                    job_id,
+                    query,
+                    gate,
+                    target_set_name,
+                    result,
+                } => {
+                    let is_current = self
+                        .active_network_job
+                        .as_ref()
+                        .map(|j| j.id == job_id)
+                        .unwrap_or(false);
+                    let was_cancelled = self
+                        .active_network_job
+                        .as_ref()
+                        .filter(|j| j.id == job_id)
+                        .map(|j| j.cancel_flag.load(Ordering::Relaxed))
+                        .unwrap_or(false);
+                    if is_current {
+                        self.active_network_job = None;
+                    }
+                    if was_cancelled {
+                        self.status_toast = format!("Cancelled live NCBI search for '{}'.", query);
+                        continue;
+                    }
+                    match result {
+                        Ok(net_hits) => {
+                            for nh in net_hits {
+                                if !self.live_hits.iter().any(|h| h.accession == nh.accession) {
+                                    self.live_hits.push(nh);
+                                }
+                            }
+                            self.status_toast = format!(
+                                "Found {} hit(s) for '{}'. Use Select All -> Download to Set '{}'.",
+                                self.live_hits.len(),
+                                query,
+                                target_set_name
+                            );
+                        }
+                        Err(err) => {
+                            let _ = self.vault.enqueue_sync_job_for_set(
+                                &query,
+                                gate,
+                                Some(&target_set_name),
+                            );
+                            self.status_toast = format!(
+                                "Live NCBI offline ({}); showing {} cached hit(s) ready for Set '{}'.",
+                                err,
+                                self.live_hits.len(),
+                                target_set_name
+                            );
+                        }
+                    }
+                    self.reload_vault_lists();
+                }
+                WorkerMessage::DownloadToSetFinished {
+                    job_id,
+                    set_name,
+                    query_origin,
+                    mut cached_accessions,
+                    downloaded_records,
+                    failed_entries,
+                    cancelled,
+                } => {
+                    if self
+                        .active_network_job
+                        .as_ref()
+                        .map(|j| j.id == job_id)
+                        .unwrap_or(false)
+                    {
+                        self.active_network_job = None;
+                    }
+                    let mut ok_n = cached_accessions.len();
+                    for rec in downloaded_records {
+                        let acc = rec.accession.clone();
+                        if self.vault.upsert_record(&rec).is_ok() {
+                            if !cached_accessions.contains(&acc) {
+                                cached_accessions.push(acc);
+                            }
+                            ok_n += 1;
+                        }
+                    }
+                    let queued_n = failed_entries.len();
+                    for (acc, gate, _) in failed_entries {
+                        let _ = self.vault.enqueue_sync_job_for_set(&acc, gate, Some(&set_name));
+                    }
+                    if !cached_accessions.is_empty() {
+                        match self
+                            .vault
+                            .upsert_set(&set_name, &query_origin, &cached_accessions)
+                        {
+                            Ok(saved_set) => {
+                                self.set_active_set_filter(Some(saved_set.name.clone()));
+                                if let Some(first_acc) = saved_set.member_accessions.first() {
+                                    if let Ok(Some(rec)) = self.vault.get_record(first_acc) {
+                                        self.select_record(rec);
+                                    }
+                                }
+                                let prefix = if cancelled { "Cancelled partial save:" } else { "Saved" };
+                                self.status_toast = format!(
+                                    "{} {} accession(s) to Set '{}' ({} cached/downloaded, {} queued offline).",
+                                    prefix,
+                                    saved_set.member_accessions.len(),
+                                    saved_set.name,
+                                    ok_n,
+                                    queued_n
+                                );
+                            }
+                            Err(err) => {
+                                self.status_toast = format!("Save to Set failed: {}", err);
+                            }
+                        }
+                    } else if cancelled {
+                        self.status_toast = "Download cancelled before saving records.".into();
+                    } else {
+                        self.status_toast = format!(
+                            "0 records downloaded; {} item(s) queued for offline sync.",
+                            queued_n
+                        );
+                    }
+                    self.reload_vault_lists();
+                }
+                WorkerMessage::SyncFinished {
+                    job_id,
+                    outcomes,
+                    cancelled,
+                } => {
+                    if self
+                        .active_network_job
+                        .as_ref()
+                        .map(|j| j.id == job_id)
+                        .unwrap_or(false)
+                    {
+                        self.active_network_job = None;
+                    }
+                    let mut ok_n = 0usize;
+                    let mut err_n = 0usize;
+                    for (sync_id, target_set, query_origin, outcome) in outcomes {
+                        match outcome {
+                            Ok(recs) => {
+                                for rec in &recs {
+                                    let _ = self.vault.upsert_record(rec);
+                                    if let Some(sname) = &target_set {
+                                        let _ = self.vault.upsert_set(
+                                            sname,
+                                            &query_origin,
+                                            &[rec.accession.clone()],
+                                        );
+                                    }
+                                }
+                                let _ = self.vault.mark_sync_job_status(sync_id, "synced", None);
+                                ok_n += 1;
+                            }
+                            Err(err) => {
+                                let _ =
+                                    self.vault
+                                        .mark_sync_job_status(sync_id, "error", Some(&err));
+                                err_n += 1;
+                            }
+                        }
+                    }
+                    self.reload_vault_lists();
+                    self.status_toast = if cancelled {
+                        format!("Sync cancelled: {} synced, {} pending/failed.", ok_n, err_n)
+                    } else {
+                        format!("Sync finished: {} synced, {} pending/failed.", ok_n, err_n)
+                    };
+                }
+                WorkerMessage::LiveRegionFinished {
+                    job_id,
+                    accession,
+                    start,
+                    end,
+                    strand,
+                    result,
+                } => {
+                    if self
+                        .active_network_job
+                        .as_ref()
+                        .map(|j| j.id == job_id)
+                        .unwrap_or(false)
+                    {
+                        self.active_network_job = None;
+                    }
+                    match result {
+                        Ok(seq) => {
+                            let wrapped = wrap_fasta_sequence(&seq, 70);
+                            self.export_preview = format!(
+                                ">{}:{}-{}({}) [Live NCBI EFetch] ({} residues)\n{}\n",
+                                accession,
+                                start,
+                                end,
+                                strand.symbol(),
+                                seq.len(),
+                                wrapped
+                            );
+                            self.status_toast = format!(
+                                "Fetched live NCBI EFetch region {}:{}-{} ({} residues).",
+                                accession,
+                                start,
+                                end,
+                                seq.len()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_toast = format!("Fetch Live Region failed: {}", err);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn refresh_multifasta_cache(&mut self) {
@@ -319,6 +674,7 @@ impl GenomeVaultApp {
         self.zoom = 1.0;
         self.pan_norm = 0.5;
         self.circular_angle_rad = -std::f32::consts::FRAC_PI_2;
+        self.genetic_code = infer_genetic_code(&rec);
         if let Some(first_ann) = rec.annotations.first().cloned() {
             self.export_start = first_ann.start;
             self.export_end = first_ann
@@ -432,7 +788,11 @@ impl GenomeVaultApp {
             }
         }
 
-        // 2. Live NCBI search merged cleanly into staged multi-selectable hits
+        // 2. Live NCBI search runs asynchronously off the UI thread so egui never stalls
+        self.selected_accessions.clear();
+        self.live_hits = staged_hits;
+        self.reload_vault_lists();
+
         if self.offline_mode {
             let _ = self.vault.enqueue_sync_job_for_set(
                 &self.search_query,
@@ -441,47 +801,37 @@ impl GenomeVaultApp {
             );
             self.status_toast = format!(
                 "Offline Vault: found {} local hit(s) & queued '{}' for Set '{}'.",
-                staged_hits.len(),
+                self.live_hits.len(),
                 self.search_query,
                 self.target_set_name
             );
         } else {
-            match self
-                .harvester
-                .search_gated(&self.search_query, Some(self.active_gate), 12)
-            {
-                Ok(net_hits) => {
-                    for nh in net_hits {
-                        if !staged_hits.iter().any(|h| h.accession == nh.accession) {
-                            staged_hits.push(nh);
-                        }
-                    }
-                    self.status_toast = format!(
-                        "Found {} hit(s) for '{}'. Use Select All -> Download to Set '{}'.",
-                        staged_hits.len(),
-                        self.search_query,
-                        self.target_set_name
-                    );
-                }
-                Err(e) => {
-                    let _ = self.vault.enqueue_sync_job_for_set(
-                        &self.search_query,
-                        self.active_gate,
-                        Some(&self.target_set_name),
-                    );
-                    self.status_toast = format!(
-                        "Live NCBI offline ({}); showing {} cached hit(s) ready for Set '{}'.",
-                        e,
-                        staged_hits.len(),
-                        self.target_set_name
-                    );
-                }
-            }
+            let query = self.search_query.clone();
+            let gate = self.active_gate;
+            let target_set = self.target_set_name.clone();
+            let local_n = self.live_hits.len();
+            let (job_id, _cancel, tx, api_key) = self.start_network_job(
+                "NCBI Search",
+                1,
+                format!("Querying NCBI {} for '{}'...", gate.label(), query),
+            );
+            self.status_toast = format!(
+                "Showing {} cached hit(s); querying live NCBI {} in background...",
+                local_n,
+                gate.label()
+            );
+            std::thread::spawn(move || {
+                let mut harvester = NcbiHarvester::new(api_key);
+                let result = harvester.search_gated(&query, Some(gate), 12);
+                let _ = tx.send(WorkerMessage::SearchFinished {
+                    job_id,
+                    query,
+                    gate,
+                    target_set_name: target_set,
+                    result,
+                });
+            });
         }
-
-        self.selected_accessions.clear();
-        self.live_hits = staged_hits;
-        self.reload_vault_lists();
     }
 
     fn download_selected_to_set(&mut self, select_all_first: bool) {
@@ -513,33 +863,231 @@ impl GenomeVaultApp {
             self.target_set_name.trim().to_string()
         };
 
-        match self.vault.download_entries_to_set(
-            &chosen,
-            &set_name,
-            &self.search_query,
-            self.offline_mode,
-            &mut self.harvester,
-        ) {
-            Ok((saved_set, ok_n, queued_n)) => {
-                self.set_active_set_filter(Some(saved_set.name.clone()));
-                self.reload_vault_lists();
-                if let Some(first_acc) = saved_set.member_accessions.first() {
-                    if let Ok(Some(rec)) = self.vault.get_record(first_acc) {
-                        self.select_record(rec);
+        if self.offline_mode {
+            match self.vault.download_entries_to_set(
+                &chosen,
+                &set_name,
+                &self.search_query,
+                true,
+                &mut self.harvester,
+            ) {
+                Ok((saved_set, ok_n, queued_n)) => {
+                    self.set_active_set_filter(Some(saved_set.name.clone()));
+                    self.reload_vault_lists();
+                    if let Some(first_acc) = saved_set.member_accessions.first() {
+                        if let Ok(Some(rec)) = self.vault.get_record(first_acc) {
+                            self.select_record(rec);
+                        }
                     }
+                    self.status_toast = format!(
+                        "Saved {} accession(s) to Set '{}' ({} cached, {} queued offline).",
+                        saved_set.member_accessions.len(),
+                        saved_set.name,
+                        ok_n,
+                        queued_n
+                    );
                 }
-                self.status_toast = format!(
-                    "Saved {} accession(s) to Set '{}' ({} cached/downloaded, {} queued offline).",
-                    saved_set.member_accessions.len(),
-                    saved_set.name,
-                    ok_n,
-                    queued_n
-                );
+                Err(err) => {
+                    self.status_toast = format!("Download to Set failed: {}", err);
+                }
             }
-            Err(err) => {
-                self.status_toast = format!("Download to Set failed: {}", err);
+            return;
+        }
+
+        let mut cached_accessions = Vec::new();
+        let mut to_fetch = Vec::new();
+        for entry in chosen {
+            if let Ok(Some(existing)) = self.vault.get_record(&entry.accession) {
+                cached_accessions.push(existing.accession);
+            } else {
+                to_fetch.push(entry);
             }
         }
+
+        if to_fetch.is_empty() {
+            match self
+                .vault
+                .upsert_set(&set_name, &self.search_query, &cached_accessions)
+            {
+                Ok(saved_set) => {
+                    self.set_active_set_filter(Some(saved_set.name.clone()));
+                    self.reload_vault_lists();
+                    if let Some(first_acc) = saved_set.member_accessions.first() {
+                        if let Ok(Some(rec)) = self.vault.get_record(first_acc) {
+                            self.select_record(rec);
+                        }
+                    }
+                    self.status_toast = format!(
+                        "Saved {} locally cached accession(s) into Set '{}'.",
+                        saved_set.member_accessions.len(),
+                        saved_set.name
+                    );
+                }
+                Err(err) => {
+                    self.status_toast = format!("Save to Set failed: {}", err);
+                }
+            }
+            return;
+        }
+
+        let total = to_fetch.len();
+        let query_origin = self.search_query.clone();
+        let (job_id, cancel_flag, tx, api_key) = self.start_network_job(
+            format!("Fetch -> {}", set_name),
+            total,
+            format!("Downloading {} uncached accession(s)...", total),
+        );
+        self.status_toast = format!(
+            "Downloading {} accession(s) for Set '{}' in background...",
+            total, set_name
+        );
+
+        std::thread::spawn(move || {
+            let mut harvester = NcbiHarvester::new(api_key);
+            let mut downloaded_records = Vec::new();
+            let mut failed_entries = Vec::new();
+            let mut cancelled = false;
+
+            for (idx, entry) in to_fetch.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                let _ = tx.send(WorkerMessage::Progress {
+                    job_id,
+                    completed: idx,
+                    total,
+                    detail: format!("Fetching {} ({}/{})", entry.accession, idx + 1, total),
+                });
+                match harvester.download_gated_record(&entry.accession, entry.inferred_gate, None)
+                {
+                    Ok(rec) => downloaded_records.push(rec),
+                    Err(err) => failed_entries.push((entry.accession, entry.inferred_gate, err)),
+                }
+            }
+            let _ = tx.send(WorkerMessage::DownloadToSetFinished {
+                job_id,
+                set_name,
+                query_origin,
+                cached_accessions,
+                downloaded_records,
+                failed_entries,
+                cancelled,
+            });
+        });
+    }
+
+    fn trigger_sync_queue_async(&mut self) {
+        if self.offline_mode {
+            self.status_toast = "Disable Offline Vault Mode to run live NCBI queue sync.".into();
+            return;
+        }
+        let pending: Vec<SyncQueueJob> = self
+            .vault
+            .list_sync_jobs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|j| j.status == "queued" || j.status == "error")
+            .collect();
+        if pending.is_empty() {
+            self.status_toast = "Sync queue is already empty (0 pending jobs).".into();
+            return;
+        }
+
+        let total = pending.len();
+        let (job_id, cancel_flag, tx, api_key) = self.start_network_job(
+            "NCBI Sync Queue",
+            total,
+            format!("Syncing {} queued job(s)...", total),
+        );
+        self.status_toast = format!("Running {} queued sync job(s) in background...", total);
+
+        std::thread::spawn(move || {
+            let mut harvester = NcbiHarvester::new(api_key);
+            let mut outcomes = Vec::with_capacity(pending.len());
+            let mut cancelled = false;
+
+            for (idx, job) in pending.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                let _ = tx.send(WorkerMessage::Progress {
+                    job_id,
+                    completed: idx,
+                    total,
+                    detail: format!(
+                        "Syncing {} ({}/{})",
+                        job.query_or_accession,
+                        idx + 1,
+                        total
+                    ),
+                });
+                let outcome = if job.query_or_accession.contains(' ') {
+                    harvester
+                        .search_gated(&job.query_or_accession, Some(job.gated_type), 5)
+                        .and_then(|hits| {
+                            let first = hits
+                                .first()
+                                .ok_or_else(|| "No matching NCBI hits found.".to_string())?;
+                            harvester
+                                .download_gated_record(&first.accession, job.gated_type, None)
+                                .map(|r| vec![r])
+                        })
+                } else {
+                    harvester
+                        .download_gated_record(&job.query_or_accession, job.gated_type, None)
+                        .map(|r| vec![r])
+                };
+                outcomes.push((job.id, job.target_set, job.query_or_accession, outcome));
+            }
+            let _ = tx.send(WorkerMessage::SyncFinished {
+                job_id,
+                outcomes,
+                cancelled,
+            });
+        });
+    }
+
+    fn trigger_fetch_live_region_async(&mut self) {
+        if self.offline_mode {
+            self.status_toast =
+                "Disable Offline Vault Mode to fetch live EFetch regions from NCBI.".into();
+            return;
+        }
+        let Some(rec) = self.active_record.as_ref() else {
+            self.status_toast = "Select a record before fetching a live EFetch region.".into();
+            return;
+        };
+        let accession = rec.accession.clone();
+        let is_protein = rec.data_type.is_amino_acid();
+        let start = self.export_start.max(1);
+        let end = self.export_end.max(start);
+        let strand = self.export_strand;
+        let reverse = strand == Strand::Reverse && !is_protein;
+
+        let (job_id, _cancel_flag, tx, api_key) = self.start_network_job(
+            "EFetch Live Region",
+            1,
+            format!("Fetching {}:{}-{}...", accession, start, end),
+        );
+        self.status_toast = format!(
+            "Fetching live NCBI region {}:{}-{} in background...",
+            accession, start, end
+        );
+
+        std::thread::spawn(move || {
+            let mut harvester = NcbiHarvester::new(api_key);
+            let result = harvester.fetch_live_region_fasta(&accession, is_protein, start, end, reverse);
+            let _ = tx.send(WorkerMessage::LiveRegionFinished {
+                job_id,
+                accession,
+                start,
+                end,
+                strand,
+                result,
+            });
+        });
     }
 
     fn refresh_export_preview(&mut self) {
@@ -586,12 +1134,76 @@ impl eframe::App for GenomeVaultApp {
 
 impl GenomeVaultApp {
     pub fn ui_step(&mut self, ctx: &egui::Context) {
+        self.poll_worker_messages();
+        if self.active_network_job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        let any_modal = self.show_accession_upload_modal
+            || self.show_import_bundle_modal
+            || self.show_settings_modal
+            || self.show_about_window;
+        let wants_kb = ctx.wants_keyboard_input();
+
         ctx.input(|i| {
             if i.key_pressed(egui::Key::F1) {
                 self.show_about_window = !self.show_about_window;
             }
-            if i.key_pressed(egui::Key::Escape) && self.show_about_window {
+            if i.key_pressed(egui::Key::Escape) {
                 self.show_about_window = false;
+                self.show_import_bundle_modal = false;
+                self.show_settings_modal = false;
+            }
+            if !any_modal && i.modifiers.command && i.key_pressed(egui::Key::F) {
+                self.search_box_focus_requested = true;
+            }
+            if !wants_kb && !any_modal {
+                let gate_idx = if i.key_pressed(egui::Key::Num1) {
+                    Some(0)
+                } else if i.key_pressed(egui::Key::Num2) {
+                    Some(1)
+                } else if i.key_pressed(egui::Key::Num3) {
+                    Some(2)
+                } else if i.key_pressed(egui::Key::Num4) {
+                    Some(3)
+                } else if i.key_pressed(egui::Key::Num5) {
+                    Some(4)
+                } else {
+                    None
+                };
+                if let Some(idx) = gate_idx {
+                    let gate = NcbiDataType::ALL[idx];
+                    self.active_gate = gate;
+                    self.central_view_mode = CentralViewMode::RecordViewer;
+                    if let Some(rec) = self
+                        .cached_records
+                        .iter()
+                        .find(|r| r.data_type == gate)
+                        .cloned()
+                    {
+                        self.select_record(rec);
+                    }
+                }
+                if i.key_pressed(egui::Key::M) {
+                    self.central_view_mode = match self.central_view_mode {
+                        CentralViewMode::RecordViewer => {
+                            self.multifasta_dirty = true;
+                            CentralViewMode::SetMultiFasta
+                        }
+                        CentralViewMode::SetMultiFasta => CentralViewMode::RecordViewer,
+                    };
+                }
+                if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    self.zoom = (self.zoom * 1.45).min(250.0);
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    self.zoom = (self.zoom / 1.45).max(1.0);
+                }
+                if i.key_pressed(egui::Key::Num0) {
+                    self.zoom = 1.0;
+                    self.pan_norm = 0.5;
+                    self.circular_angle_rad = -std::f32::consts::FRAC_PI_2;
+                }
             }
         });
 
@@ -660,6 +1272,117 @@ impl GenomeVaultApp {
             }
         }
 
+        if self.show_import_bundle_modal {
+            let mut open = self.show_import_bundle_modal;
+            egui::Window::new("Import Portable Vault JSON Bundle")
+                .open(&mut open)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.label("Import an OfflineVaultBundle JSON file exported by GenBankVault into SQLite:");
+                    ui.horizontal(|ui| {
+                        ui.label("Bundle file:");
+                        ui.text_edit_singleline(&mut self.import_bundle_path);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Import JSON Bundle").clicked() {
+                            match std::fs::read_to_string(&self.import_bundle_path) {
+                                Ok(raw) => match serde_json::from_str::<OfflineVaultBundle>(&raw) {
+                                    Ok(bundle) => match self.vault.import_bundle(&bundle) {
+                                        Ok(n) => {
+                                            self.reload_vault_lists();
+                                            self.status_toast = format!(
+                                                "Imported {} record(s) and {} Set(s) from {}.",
+                                                n,
+                                                bundle.sets.len(),
+                                                self.import_bundle_path
+                                            );
+                                            self.show_import_bundle_modal = false;
+                                        }
+                                        Err(e) => {
+                                            self.status_toast = format!("Vault import error: {}", e);
+                                        }
+                                    },
+                                    Err(e) => {
+                                        self.status_toast = format!(
+                                            "Invalid OfflineVaultBundle JSON ({}): {}",
+                                            self.import_bundle_path, e
+                                        );
+                                    }
+                                },
+                                Err(e) => {
+                                    self.status_toast = format!(
+                                        "Failed reading bundle {}: {}",
+                                        self.import_bundle_path, e
+                                    );
+                                }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_import_bundle_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_import_bundle_modal = false;
+            }
+        }
+
+        if self.show_settings_modal {
+            let mut open = self.show_settings_modal;
+            egui::Window::new("NCBI Entrez / Datasets v2 Settings")
+                .open(&mut open)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label("Configure runtime NCBI_API_KEY (increases Entrez limit from 3 req/s to 10 req/s):");
+                    ui.horizontal(|ui| {
+                        ui.label("NCBI_API_KEY:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.api_key_input)
+                                .password(true)
+                                .desired_width(260.0)
+                                .hint_text("Paste NCBI API key..."),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Active rate ceiling: {} req/s ({})",
+                            self.harvester.rate_limit_rps(),
+                            if self.harvester.has_api_key() {
+                                "API key active"
+                            } else {
+                                "anonymous Entrez default"
+                            }
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(125, 211, 252)),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply Key").clicked() {
+                            self.harvester.set_api_key(Some(self.api_key_input.clone()));
+                            self.status_toast = format!(
+                                "Updated NCBI_API_KEY (rate limit: {} req/s).",
+                                self.harvester.rate_limit_rps()
+                            );
+                            self.show_settings_modal = false;
+                        }
+                        if ui.button("Clear Key").clicked() {
+                            self.api_key_input.clear();
+                            self.harvester.set_api_key(None);
+                            self.status_toast =
+                                "Cleared NCBI_API_KEY (reverted to 3 req/s rate limit).".into();
+                        }
+                        if ui.button("Close").clicked() {
+                            self.show_settings_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_settings_modal = false;
+            }
+        }
+
         egui::TopBottomPanel::top("top_search_and_gates").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -669,24 +1392,31 @@ impl GenomeVaultApp {
                         .strong(),
                 );
                 ui.separator();
-                ui.checkbox(&mut self.offline_mode, "Offline Vault Mode");
-                ui.checkbox(&mut self.auto_route_gate, "Auto-Route Gate");
+                ui.checkbox(&mut self.offline_mode, "Offline Vault Mode")
+                    .on_hover_text("Skip live NCBI HTTP requests; stage searches locally and enqueue sync jobs.");
+                ui.checkbox(&mut self.auto_route_gate, "Auto-Route Gate")
+                    .on_hover_text("Infer the 5-type NCBI biological gate automatically from query terms or accessions.");
 
-                if ui.button("Upload Accession List").clicked() {
+                if ui
+                    .button("Upload Accession List")
+                    .on_hover_text("Stage and batch-download an accession list (.txt/.csv/.tsv) into a named Set.")
+                    .clicked()
+                {
                     self.show_accession_upload_modal = true;
                 }
 
-                if ui.button("Sync Queue Now").clicked() {
-                    match self.vault.run_pending_sync(&mut self.harvester) {
-                        Ok((ok_n, err_n)) => {
-                            self.reload_vault_lists();
-                            self.status_toast =
-                                format!("Sync finished: {} synced, {} pending/failed.", ok_n, err_n);
-                        }
-                        Err(e) => self.status_toast = format!("Sync error: {}", e),
-                    }
+                if ui
+                    .button("Sync Queue Now")
+                    .on_hover_text("Process queued offline NCBI fetch jobs asynchronously on a background worker thread.")
+                    .clicked()
+                {
+                    self.trigger_sync_queue_async();
                 }
-                if ui.button("Export Vault JSON").clicked() {
+                if ui
+                    .button("Export Vault JSON")
+                    .on_hover_text("Write all cached records, Sets, and slices to ./genbank_vault_bundle.json.")
+                    .clicked()
+                {
                     let active_acc = self.active_record.as_ref().map(|r| r.accession.clone());
                     if let Ok(bundle) = self.vault.export_bundle(
                         self.active_gate,
@@ -702,8 +1432,26 @@ impl GenomeVaultApp {
                         }
                     }
                 }
+                if ui
+                    .button("Import Vault JSON")
+                    .on_hover_text("Import records and Sets from a portable OfflineVaultBundle JSON file.")
+                    .clicked()
+                {
+                    self.show_import_bundle_modal = true;
+                }
+                if ui
+                    .button("API Key")
+                    .on_hover_text("Set runtime NCBI_API_KEY (raises rate limit to 10 req/s).")
+                    .clicked()
+                {
+                    self.show_settings_modal = true;
+                }
                 ui.separator();
-                if ui.button("About").clicked() {
+                if ui
+                    .button("About")
+                    .on_hover_text("Open version, license, citations & hotkeys (F1).")
+                    .clicked()
+                {
                     self.show_about_window = !self.show_about_window;
                 }
             });
@@ -712,10 +1460,17 @@ impl GenomeVaultApp {
             ui.horizontal(|ui| {
                 let edit = egui::TextEdit::singleline(&mut self.search_query)
                     .desired_width(380.0)
-                    .hint_text("Search NCBI (e.g., homo sapiens COX1, primates chromosome 1 human orthologs)...");
+                    .hint_text("Search NCBI (Ctrl+F) e.g. homo sapiens COX1, primates chr 1 orthologs...");
                 let resp = ui.add(edit);
+                if self.search_box_focus_requested {
+                    resp.request_focus();
+                    self.search_box_focus_requested = false;
+                }
                 if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    || ui.button("Search & Stage").clicked()
+                    || ui
+                        .button("Search & Stage")
+                        .on_hover_text("Search offline SQLite vault immediately and query live NCBI asynchronously.")
+                        .clicked()
                 {
                     self.execute_search();
                 }
@@ -739,7 +1494,7 @@ impl GenomeVaultApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Gated Modality:").strong());
-                for gate in NcbiDataType::ALL {
+                for (idx, gate) in NcbiDataType::ALL.iter().copied().enumerate() {
                     let selected = self.active_gate == gate;
                     let fill = if selected {
                         Color32::from_rgb(15, 118, 110)
@@ -751,7 +1506,16 @@ impl GenomeVaultApp {
                     )
                     .fill(fill)
                     .corner_radius(CornerRadius::same(6));
-                    if ui.add(btn).clicked() {
+                    if ui
+                        .add(btn)
+                        .on_hover_text(format!(
+                            "{} [Shortcut: {}] — NCBI DB: {}",
+                            gate.viewer_name(),
+                            idx + 1,
+                            gate.primary_ncbi_db()
+                        ))
+                        .clicked()
+                    {
                         self.active_gate = gate;
                         if let Some(rec) = self
                             .cached_records
@@ -769,6 +1533,27 @@ impl GenomeVaultApp {
                     .small()
                     .color(Color32::from_rgb(125, 211, 252)),
             );
+            if let Some(job) = &self.active_network_job {
+                let frac = (job.completed as f32 / job.total.max(1) as f32).clamp(0.0, 1.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(format!("[{}]", job.label))
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(94, 234, 212)),
+                    );
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(220.0)
+                            .text(format!("{}/{} — {}", job.completed, job.total, job.detail)),
+                    );
+                    if ui.small_button("Cancel").clicked() {
+                        job.cancel_flag.store(true, Ordering::Relaxed);
+                        self.status_toast = format!("Cancelling {}...", job.label);
+                    }
+                });
+            }
             if !self.status_toast.is_empty() {
                 ui.label(
                     egui::RichText::new(&self.status_toast)
@@ -820,7 +1605,11 @@ impl GenomeVaultApp {
                 });
 
                 ui.horizontal(|ui| {
-                    if ui.small_button("Multi-FASTA View").clicked() {
+                    if ui
+                        .small_button("Multi-FASTA View")
+                        .on_hover_text("Toggle Set Multi-FASTA builder & QA inspector [Shortcut: M]")
+                        .clicked()
+                    {
                         self.central_view_mode = CentralViewMode::SetMultiFasta;
                         self.multifasta_dirty = true;
                     }
@@ -845,6 +1634,49 @@ impl GenomeVaultApp {
                     }
                 });
 
+                if let Some(active_set) = self.active_set_filter.clone() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.set_rename_input)
+                                .desired_width(135.0)
+                                .hint_text("Rename Set..."),
+                        );
+                        if ui
+                            .small_button("Rename")
+                            .on_hover_text("Rename the active SQLite Set")
+                            .clicked()
+                        {
+                            let new_name = self.set_rename_input.clone();
+                            match self.vault.rename_set(&active_set, &new_name) {
+                                Ok(renamed) => {
+                                    self.set_active_set_filter(Some(renamed.name.clone()));
+                                    self.reload_vault_lists();
+                                    self.status_toast = format!(
+                                        "Renamed Set '{}' -> '{}'.",
+                                        active_set, renamed.name
+                                    );
+                                }
+                                Err(e) => self.status_toast = e,
+                            }
+                        }
+                        if ui
+                            .small_button("Delete Set")
+                            .on_hover_text("Delete the Set container from SQLite (records remain in All)")
+                            .clicked()
+                        {
+                            match self.vault.delete_set(&active_set) {
+                                Ok(n) => {
+                                    self.set_active_set_filter(None);
+                                    self.reload_vault_lists();
+                                    self.status_toast =
+                                        format!("Deleted Set '{}' ({} row(s)).", active_set, n);
+                                }
+                                Err(e) => self.status_toast = e,
+                            }
+                        }
+                    });
+                }
+
                 ui.separator();
                 let visible_vault_records: Vec<VaultRecord> = if let Some(sname) = &self.active_set_filter {
                     self.vault.get_records_in_set(sname).unwrap_or_default()
@@ -853,6 +1685,8 @@ impl GenomeVaultApp {
                 };
 
                 let mut clicked_rec: Option<VaultRecord> = None;
+                let mut remove_from_set_acc: Option<String> = None;
+                let mut delete_record_acc: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("vault_records_scroll")
                     .max_height(215.0)
@@ -883,6 +1717,21 @@ impl GenomeVaultApp {
                                         if ui.small_button("View").clicked() {
                                             clicked_rec = Some(rec.clone());
                                         }
+                                        if self.active_set_filter.is_some()
+                                            && ui
+                                                .small_button("-Set")
+                                                .on_hover_text("Remove record from the active Set")
+                                                .clicked()
+                                        {
+                                            remove_from_set_acc = Some(rec.accession.clone());
+                                        }
+                                        if ui
+                                            .small_button("Del")
+                                            .on_hover_text("Delete record from local SQLite vault")
+                                            .clicked()
+                                        {
+                                            delete_record_acc = Some(rec.accession.clone());
+                                        }
                                     });
                                     ui.label(egui::RichText::new(&rec.organism).small());
                                 });
@@ -892,6 +1741,34 @@ impl GenomeVaultApp {
                 if let Some(r) = clicked_rec {
                     self.central_view_mode = CentralViewMode::RecordViewer;
                     self.select_record(r);
+                }
+                if let (Some(sname), Some(acc)) = (self.active_set_filter.clone(), remove_from_set_acc) {
+                    match self.vault.remove_member_from_set(&sname, &acc) {
+                        Ok(_) => {
+                            self.reload_vault_lists();
+                            self.status_toast = format!("Removed {} from Set '{}'.", acc, sname);
+                        }
+                        Err(e) => self.status_toast = e,
+                    }
+                }
+                if let Some(acc) = delete_record_acc {
+                    match self.vault.delete_record(&acc) {
+                        Ok(_) => {
+                            if self
+                                .active_record
+                                .as_ref()
+                                .map(|r| r.accession == acc)
+                                .unwrap_or(false)
+                            {
+                                self.active_record = None;
+                                self.selected_target = None;
+                                self.export_preview.clear();
+                            }
+                            self.reload_vault_lists();
+                            self.status_toast = format!("Deleted {} from local SQLite vault.", acc);
+                        }
+                        Err(e) => self.status_toast = e,
+                    }
                 }
 
                 ui.separator();
@@ -1103,12 +1980,20 @@ impl GenomeVaultApp {
                     self.refresh_export_preview();
                 }
 
-                ui.horizontal(|ui| {
-                    if ui.button("Copy Sequence").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Copy Sequence")
+                        .on_hover_text("Copy the formatted slice preview to the clipboard.")
+                        .clicked()
+                    {
                         ctx.copy_text(self.export_preview.clone());
                         self.status_toast = "Copied exported sequence slice to clipboard.".into();
                     }
-                    if ui.button("Save Slice to Vault").clicked() {
+                    if ui
+                        .button("Save Slice to Vault")
+                        .on_hover_text("Persist slice to SQLite saved_slices and write to local disk.")
+                        .clicked()
+                    {
                         if let Some(rec) = &self.active_record {
                             if let Ok(slice) = export_region(
                                 rec,
@@ -1131,6 +2016,13 @@ impl GenomeVaultApp {
                                     format!("Saved slice to SQLite vault and ./{}", fname);
                             }
                         }
+                    }
+                    if ui
+                        .button("Fetch Live Region")
+                        .on_hover_text("Fetch [Start..End] live via NCBI Entrez EFetch seq_start/seq_stop in background.")
+                        .clicked()
+                    {
+                        self.trigger_fetch_live_region_async();
                     }
                 });
 
@@ -1215,6 +2107,9 @@ impl GenomeVaultApp {
                             "https://github.com/bpwhite/crvscience-genbank-vault",
                         );
                     });
+                    ui.separator();
+                    ui.strong("Keyboard Shortcuts:");
+                    ui.small("Ctrl+F: Focus Search  |  1-5: Switch Gate  |  M: Multi-FASTA View  |  +/-: Zoom  |  0: Reset View  |  F1: About");
                     ui.add_space(6.0);
                     if ui.button("Close").clicked() {
                         self.show_about_window = false;
@@ -1491,21 +2386,55 @@ impl GenomeVaultApp {
             return;
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong(rec.data_type.viewer_name());
             ui.separator();
-            if ui.button("Zoom +").clicked() {
+            if ui
+                .button("Zoom +")
+                .on_hover_text("Zoom in [Shortcut: +]")
+                .clicked()
+            {
                 self.zoom = (self.zoom * 1.45).min(250.0);
             }
-            if ui.button("Zoom -").clicked() {
+            if ui
+                .button("Zoom -")
+                .on_hover_text("Zoom out [Shortcut: -]")
+                .clicked()
+            {
                 self.zoom = (self.zoom / 1.45).max(1.0);
             }
-            if ui.button("Reset View").clicked() {
+            if ui
+                .button("Reset View")
+                .on_hover_text("Reset zoom, pan & rotation [Shortcut: 0]")
+                .clicked()
+            {
                 self.zoom = 1.0;
                 self.pan_norm = 0.5;
                 self.circular_angle_rad = -std::f32::consts::FRAC_PI_2;
             }
             ui.label(format!("Zoom: {:.1}x", self.zoom));
+            if matches!(
+                rec.data_type,
+                NcbiDataType::Nucleotide | NcbiDataType::CircularGenome
+            ) {
+                ui.separator();
+                ui.label("Code:");
+                egui::ComboBox::from_id_salt("viewer_genetic_code_combo")
+                    .selected_text(self.genetic_code.label())
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.genetic_code,
+                            GeneticCode::Standard,
+                            GeneticCode::Standard.label(),
+                        );
+                        ui.selectable_value(
+                            &mut self.genetic_code,
+                            GeneticCode::VertebrateMitochondrial,
+                            GeneticCode::VertebrateMitochondrial.label(),
+                        );
+                    });
+            }
             if !rec.topology_circular && rec.data_type != NcbiDataType::LinearGenome {
                 let (ws, we) = self.visible_bp_window(rec.length);
                 ui.label(
@@ -1549,8 +2478,10 @@ impl GenomeVaultApp {
         } else {
             None
         };
+        let hover_pos = response.hover_pos();
 
         let mut clicked_target: Option<InspectorTarget> = None;
+        let mut hover_tip: Option<String> = None;
         match rec.data_type {
             NcbiDataType::CircularGenome => {
                 self.draw_circular_genome_canvas(
@@ -1558,7 +2489,9 @@ impl GenomeVaultApp {
                     rect,
                     &rec,
                     click_pos,
+                    hover_pos,
                     &mut clicked_target,
+                    &mut hover_tip,
                 );
             }
             NcbiDataType::LinearGenome => {
@@ -1567,7 +2500,9 @@ impl GenomeVaultApp {
                     rect,
                     &rec,
                     click_pos,
+                    hover_pos,
                     &mut clicked_target,
+                    &mut hover_tip,
                 );
             }
             NcbiDataType::LinearChromosome => {
@@ -1576,7 +2511,9 @@ impl GenomeVaultApp {
                     rect,
                     &rec,
                     click_pos,
+                    hover_pos,
                     &mut clicked_target,
+                    &mut hover_tip,
                 );
             }
             NcbiDataType::Nucleotide => {
@@ -1585,7 +2522,9 @@ impl GenomeVaultApp {
                     rect,
                     &rec,
                     click_pos,
+                    hover_pos,
                     &mut clicked_target,
+                    &mut hover_tip,
                 );
             }
             NcbiDataType::Protein => {
@@ -1594,9 +2533,14 @@ impl GenomeVaultApp {
                     rect,
                     &rec,
                     click_pos,
+                    hover_pos,
                     &mut clicked_target,
+                    &mut hover_tip,
                 );
             }
+        }
+        if let Some(tip) = hover_tip {
+            response.on_hover_text(tip);
         }
 
         if let Some(hit) = clicked_target {
@@ -2012,23 +2956,68 @@ impl GenomeVaultApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_circular_genome_canvas(
         &self,
         painter: &Painter,
         rect: Rect,
         rec: &VaultRecord,
         click_pos: Option<Pos2>,
+        hover_pos: Option<Pos2>,
         clicked_target: &mut Option<InspectorTarget>,
+        hover_tip: &mut Option<String>,
     ) {
         let center = rect.center();
-        let base_r = rect.width().min(rect.height()) * 0.34 * self.zoom.sqrt().min(2.4);
-        let r_fwd = base_r * 1.05;
-        let r_rev = base_r * 0.88;
-        let r_skew = base_r * 0.68;
+        let base_r = rect.width().min(rect.height()) * 0.31 * self.zoom.sqrt().min(2.4);
+        let r_fwd = base_r * 1.04;
+        let r_rev = base_r * 0.87;
+        let r_skew = base_r * 0.67;
+        let r_ruler = r_fwd + 15.0;
 
         painter.circle_stroke(center, r_fwd, Stroke::new(1.5_f32, Color32::from_rgb(51, 65, 85)));
         painter.circle_stroke(center, r_rev, Stroke::new(1.5_f32, Color32::from_rgb(51, 65, 85)));
         painter.circle_stroke(center, r_skew, Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59)));
+        painter.circle_stroke(center, r_ruler, Stroke::new(1.0_f32, Color32::from_rgb(40, 52, 72)));
+
+        // Origin (0 bp) mark & outer kb scale ruler
+        let total = rec.length.max(1) as f32;
+        let ori_a = self.circular_angle_rad;
+        let ori_p0 = Pos2::new(center.x + (r_rev - 8.0) * ori_a.cos(), center.y + (r_rev - 8.0) * ori_a.sin());
+        let ori_p1 = Pos2::new(center.x + (r_ruler + 7.0) * ori_a.cos(), center.y + (r_ruler + 7.0) * ori_a.sin());
+        painter.line_segment([ori_p0, ori_p1], Stroke::new(2.0_f32, Color32::from_rgb(250, 204, 21)));
+        let ori_lbl = Pos2::new(center.x + (r_ruler + 18.0) * ori_a.cos(), center.y + (r_ruler + 18.0) * ori_a.sin());
+        painter.text(
+            ori_lbl,
+            Align2::CENTER_CENTER,
+            "0 bp / ori",
+            FontId::proportional(10.5),
+            Color32::from_rgb(250, 204, 21),
+        );
+
+        let total_kb = total / 1_000.0;
+        let kb_step = [1.0f32, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0]
+            .into_iter()
+            .find(|&s| (total_kb / s) <= 10.0)
+            .unwrap_or(2000.0);
+        let mut kb = kb_step;
+        let mut placed_rects: Vec<Rect> = vec![Rect::from_center_size(ori_lbl, Vec2::new(62.0, 15.0))];
+        while kb < total_kb * 0.96 {
+            let frac = (kb * 1_000.0) / total;
+            let a = self.circular_angle_rad + frac * TAU;
+            let t0 = Pos2::new(center.x + r_ruler * a.cos(), center.y + r_ruler * a.sin());
+            let t1 = Pos2::new(center.x + (r_ruler + 5.0) * a.cos(), center.y + (r_ruler + 5.0) * a.sin());
+            painter.line_segment([t0, t1], Stroke::new(1.2_f32, Color32::from_rgb(100, 116, 139)));
+            let tl = Pos2::new(center.x + (r_ruler + 15.0) * a.cos(), center.y + (r_ruler + 15.0) * a.sin());
+            painter.text(
+                tl,
+                Align2::CENTER_CENTER,
+                format!("{} kb", kb as u64),
+                FontId::proportional(9.5),
+                Color32::from_rgb(148, 163, 184),
+            );
+            placed_rects.push(Rect::from_center_size(tl, Vec2::new(36.0, 13.0)));
+            kb += kb_step;
+        }
 
         let skew_bins = compute_gc_skew_windows(&rec.sequence, 72);
         for (idx, &(_, skew)) in skew_bins.iter().enumerate() {
@@ -2047,7 +3036,6 @@ impl GenomeVaultApp {
             painter.line_segment([p0, p1], Stroke::new(2.5_f32, col));
         }
 
-        let total = rec.length.max(1) as f32;
         for ann in &rec.annotations {
             let ring_r = if ann.strand == Strand::Reverse {
                 r_rev
@@ -2074,21 +3062,83 @@ impl GenomeVaultApp {
                 _ => Color32::from_rgb(45, 212, 191),
             };
             for pair in pts.windows(2) {
-                painter.line_segment([pair[0], pair[1]], Stroke::new(11.0_f32, arc_col));
+                painter.line_segment([pair[0], pair[1]], Stroke::new(10.0_f32, arc_col));
             }
+
+            // Directional 3' arrowhead on stranded features
+            if ann.strand != Strand::Unstranded {
+                let (tip_a, sign) = if ann.strand == Strand::Reverse {
+                    (a_start, -1.0_f32)
+                } else {
+                    (a_end, 1.0_f32)
+                };
+                let rad = Vec2::new(tip_a.cos(), tip_a.sin());
+                let tan = Vec2::new(-tip_a.sin(), tip_a.cos()) * sign;
+                let base_pt = center + rad * ring_r - tan * 3.0;
+                let tip_pt = center + rad * ring_r + tan * 8.0;
+                let wing1 = base_pt + rad * 7.5;
+                let wing2 = base_pt - rad * 7.5;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip_pt, wing1, wing2],
+                    arc_col,
+                    Stroke::NONE,
+                ));
+            }
+
             let mid_a = 0.5 * (a_start + a_end);
-            let label_pos = Pos2::new(
-                center.x + (ring_r + 20.0) * mid_a.cos(),
-                center.y + (ring_r + 20.0) * mid_a.sin(),
+            let arc_mid_pt = Pos2::new(center.x + ring_r * mid_a.cos(), center.y + ring_r * mid_a.sin());
+            let est_w = (ann.symbol.len() as f32 * 7.2).max(28.0);
+            let base_lbl_r = if ann.strand == Strand::Reverse {
+                r_rev - 22.0
+            } else {
+                r_ruler + 28.0
+            };
+            let radial_step = if ann.strand == Strand::Reverse { -14.0 } else { 14.0 };
+            let mut label_pos = Pos2::new(
+                center.x + base_lbl_r * mid_a.cos(),
+                center.y + base_lbl_r * mid_a.sin(),
             );
+            for tier in 0..5 {
+                let cand_r = (base_lbl_r + (tier as f32) * radial_step).max(36.0);
+                let cand_pos = Pos2::new(center.x + cand_r * mid_a.cos(), center.y + cand_r * mid_a.sin());
+                let cand_rect = Rect::from_center_size(cand_pos, Vec2::new(est_w, 15.0));
+                if !placed_rects.iter().any(|r| r.intersects(cand_rect)) {
+                    label_pos = cand_pos;
+                    placed_rects.push(cand_rect);
+                    break;
+                }
+                if tier == 4 {
+                    label_pos = cand_pos;
+                    placed_rects.push(cand_rect);
+                }
+            }
+            if arc_mid_pt.distance(label_pos) > 22.0 {
+                painter.line_segment(
+                    [arc_mid_pt, label_pos],
+                    Stroke::new(0.8_f32, Color32::from_rgb(71, 85, 105)),
+                );
+            }
             painter.text(
                 label_pos,
                 Align2::CENTER_CENTER,
                 &ann.symbol,
-                FontId::proportional(12.0),
+                FontId::proportional(11.5),
                 Color32::WHITE,
             );
 
+            if let Some(hp) = hover_pos {
+                if pts.iter().any(|p| p.distance(hp) <= 13.0) || label_pos.distance(hp) <= 20.0 {
+                    *hover_tip = Some(format!(
+                        "{} ({}) | {}..{} ({}) | {}",
+                        ann.symbol,
+                        ann.feature_type,
+                        ann.start,
+                        ann.end,
+                        ann.strand.symbol(),
+                        ann.product
+                    ));
+                }
+            }
             if let Some(cp) = click_pos {
                 if pts.iter().any(|p| p.distance(cp) <= 14.0) || label_pos.distance(cp) <= 22.0 {
                     *clicked_target = Some(InspectorTarget::Annotation(ann.clone()));
@@ -2096,11 +3146,41 @@ impl GenomeVaultApp {
             }
         }
 
+        if let Some(hp) = hover_pos {
+            let v = hp - center;
+            let dist = v.length();
+            if dist >= 24.0 && dist <= r_ruler + 30.0 {
+                let mut rel_angle = (v.y.atan2(v.x) - self.circular_angle_rad) % TAU;
+                if rel_angle < 0.0 {
+                    rel_angle += TAU;
+                }
+                let cursor_bp = (((rel_angle / TAU) * total) as u64).clamp(1, rec.length.max(1));
+                let ray_a = self.circular_angle_rad + rel_angle;
+                painter.line_segment(
+                    [
+                        center + Vec2::new(ray_a.cos(), ray_a.sin()) * (r_skew - 14.0),
+                        center + Vec2::new(ray_a.cos(), ray_a.sin()) * (r_ruler + 8.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 150)),
+                );
+                if hover_tip.is_none() {
+                    *hover_tip = Some(format!("{} | Position: {} bp", rec.accession, cursor_bp));
+                }
+            }
+        }
+
+        // Top-left ring legend
+        let leg_rect = Rect::from_min_size(rect.left_top() + Vec2::new(10.0, 10.0), Vec2::new(205.0, 62.0));
+        painter.rect_filled(leg_rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(15, 23, 42, 210));
+        painter.text(leg_rect.left_top() + Vec2::new(8.0, 8.0), Align2::LEFT_TOP, "Outer ring (+ Forward) / Middle (- Reverse)", FontId::proportional(10.0), Color32::from_rgb(94, 234, 212));
+        painter.text(leg_rect.left_top() + Vec2::new(8.0, 24.0), Align2::LEFT_TOP, "Gold: Replication Origin / D-loop (0 bp)", FontId::proportional(10.0), Color32::from_rgb(250, 204, 21));
+        painter.text(leg_rect.left_top() + Vec2::new(8.0, 40.0), Align2::LEFT_TOP, "Inner GC-Skew: Green (+G) / Pink (+C)", FontId::proportional(10.0), Color32::from_rgb(148, 163, 184));
+
         painter.text(
             Pos2::new(center.x, center.y - 12.0),
             Align2::CENTER_CENTER,
             &rec.accession,
-            FontId::proportional(16.0),
+            FontId::proportional(15.5),
             Color32::from_rgb(94, 234, 212),
         );
         painter.text(
@@ -2112,13 +3192,16 @@ impl GenomeVaultApp {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_linear_genome_karyotype(
         &self,
         painter: &Painter,
         rect: Rect,
         rec: &VaultRecord,
         click_pos: Option<Pos2>,
+        hover_pos: Option<Pos2>,
         clicked_target: &mut Option<InspectorTarget>,
+        hover_tip: &mut Option<String>,
     ) {
         let chrs = &rec.chromosomes;
         if chrs.is_empty() {
@@ -2126,21 +3209,35 @@ impl GenomeVaultApp {
         }
         let max_len = chrs.iter().map(|c| c.length_bp).max().unwrap_or(1) as f32;
         let pad_x = 32.0;
-        let top_y = rect.top() + 48.0;
-        let max_bar_h = (rect.height() - 105.0).max(80.0);
+        let top_y = rect.top() + 56.0;
+        let max_bar_h = (rect.height() - 115.0).max(80.0);
         let col_w = ((rect.width() - pad_x * 2.0) / (chrs.len() as f32) * self.zoom.min(3.5)).max(22.0);
         let pan_px = (self.pan_norm - 0.5) * rect.width() * (self.zoom.min(3.5) - 1.0).max(0.0);
 
-        for (i, chr) in chrs.iter().enumerate() {
-            let x = rect.left() + pad_x + (i as f32) * col_w - pan_px;
+        painter.text(
+            Pos2::new(rect.left() + 14.0, rect.top() + 18.0),
+            Align2::LEFT_CENTER,
+            "Karyotype Ideograms (GC% Cyan-Blue)  |  Rose = Annotated Centromere  |  Gold Pin = Gene Locus",
+            FontId::proportional(11.0),
+            Color32::from_rgb(148, 163, 184),
+        );
+
+        let bar_rect_for = |idx: usize, length_bp: u64| -> Option<Rect> {
+            let x = rect.left() + pad_x + (idx as f32) * col_w - pan_px;
             if x + col_w < rect.left() || x > rect.right() {
-                continue;
+                return None;
             }
-            let h = ((chr.length_bp as f32 / max_len) * max_bar_h).max(16.0);
-            let bar_rect = Rect::from_min_size(
+            let h = ((length_bp as f32 / max_len) * max_bar_h).max(16.0);
+            Some(Rect::from_min_size(
                 Pos2::new(x + 3.0, top_y + (max_bar_h - h)),
                 Vec2::new((col_w - 8.0).clamp(10.0, 26.0), h),
-            );
+            ))
+        };
+
+        for (i, chr) in chrs.iter().enumerate() {
+            let Some(bar_rect) = bar_rect_for(i, chr.length_bp) else {
+                continue;
+            };
             let gc_norm = ((chr.gc_percent - 34.0) / 16.0).clamp(0.0, 1.0);
             let bar_col = Color32::from_rgb(
                 (38.0 + gc_norm * 50.0) as u8,
@@ -2167,6 +3264,18 @@ impl GenomeVaultApp {
                 Color32::WHITE,
             );
 
+            if let Some(hp) = hover_pos {
+                if bar_rect.expand(4.0).contains(hp) {
+                    let cen_str = chr
+                        .centromere_bp
+                        .map(|c| format!("{} bp", c))
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    *hover_tip = Some(format!(
+                        "Chr {} ({}) | {} bp | GC {:.1}% | Centromere: {}",
+                        chr.name, chr.refseq_accession, chr.length_bp, chr.gc_percent, cen_str
+                    ));
+                }
+            }
             if let Some(cp) = click_pos {
                 if bar_rect.expand(4.0).contains(cp) {
                     *clicked_target = Some(InspectorTarget::Chromosome(chr.clone()));
@@ -2177,12 +3286,22 @@ impl GenomeVaultApp {
         for ann in &rec.annotations {
             if let Some(cname) = &ann.chromosome {
                 if let Some((i, chr)) = chrs.iter().enumerate().find(|(_, c)| &c.name == cname) {
-                    let x = rect.left() + pad_x + (i as f32) * col_w - pan_px;
-                    let h = ((chr.length_bp as f32 / max_len) * max_bar_h).max(16.0);
-                    let y_top = top_y + (max_bar_h - h);
-                    let py = y_top + (ann.start as f32 / chr.length_bp.max(1) as f32) * h;
-                    let pin = Pos2::new(x + 12.0, py);
-                    painter.circle_filled(pin, 4.5, Color32::from_rgb(250, 204, 21));
+                    let Some(bar_rect) = bar_rect_for(i, chr.length_bp) else {
+                        continue;
+                    };
+                    let frac = (ann.start as f32 / chr.length_bp.max(1) as f32).clamp(0.0, 1.0);
+                    let py = bar_rect.top() + frac * bar_rect.height();
+                    let pin = Pos2::new(bar_rect.center().x, py);
+                    painter.circle_filled(pin, 5.0, Color32::from_rgb(250, 204, 21));
+                    painter.circle_stroke(pin, 5.0, Stroke::new(1.0_f32, Color32::from_rgb(15, 23, 42)));
+                    if let Some(hp) = hover_pos {
+                        if pin.distance(hp) <= 9.0 {
+                            *hover_tip = Some(format!(
+                                "Pin {} on Chr {}: {}..{} ({}) — {}",
+                                ann.symbol, cname, ann.start, ann.end, ann.strand.symbol(), ann.product
+                            ));
+                        }
+                    }
                     if let Some(cp) = click_pos {
                         if pin.distance(cp) <= 8.0 {
                             *clicked_target = Some(InspectorTarget::Annotation(ann.clone()));
@@ -2193,23 +3312,26 @@ impl GenomeVaultApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_linear_chromosome_map(
         &self,
         painter: &Painter,
         rect: Rect,
         rec: &VaultRecord,
         click_pos: Option<Pos2>,
+        hover_pos: Option<Pos2>,
         clicked_target: &mut Option<InspectorTarget>,
+        hover_tip: &mut Option<String>,
     ) {
         let (win_s, win_e) = self.visible_bp_window(rec.length);
         let span = (win_e.saturating_sub(win_s).max(1)) as f32;
-        let left = rect.left() + 36.0;
-        let width = (rect.width() - 72.0).max(80.0);
+        let left = rect.left() + 44.0;
+        let width = (rect.width() - 80.0).max(80.0);
 
-        let ideo_y = rect.top() + 42.0;
+        let ideo_y = rect.top() + 40.0;
         for band in &rec.cytobands {
-            let x0 = left + (band.start as f32 / rec.length as f32) * width;
-            let x1 = left + (band.end as f32 / rec.length as f32) * width;
+            let x0 = left + (band.start as f32 / rec.length.max(1) as f32) * width;
+            let x1 = left + (band.end as f32 / rec.length.max(1) as f32) * width;
             let col = match band.stain.as_str() {
                 "acen" => Color32::from_rgb(225, 29, 72),
                 "gpos75" => Color32::from_rgb(51, 65, 85),
@@ -2222,9 +3344,17 @@ impl GenomeVaultApp {
                 Pos2::new(x1.max(x0 + 2.0), ideo_y + 20.0),
             );
             painter.rect_filled(br, CornerRadius::same(3), col);
+            if let Some(hp) = hover_pos {
+                if br.expand(2.0).contains(hp) {
+                    *hover_tip = Some(format!(
+                        "Band {} ({}) | {}..{} bp",
+                        band.name, band.stain, band.start, band.end
+                    ));
+                }
+            }
         }
-        let vx0 = left + (win_s as f32 / rec.length as f32) * width;
-        let vx1 = left + (win_e as f32 / rec.length as f32) * width;
+        let vx0 = left + (win_s as f32 / rec.length.max(1) as f32) * width;
+        let vx1 = left + (win_e as f32 / rec.length.max(1) as f32) * width;
         painter.rect_stroke(
             Rect::from_min_max(
                 Pos2::new(vx0, ideo_y - 3.0),
@@ -2240,6 +3370,22 @@ impl GenomeVaultApp {
             [Pos2::new(left, track_y), Pos2::new(left + width, track_y)],
             Stroke::new(2.0_f32, Color32::from_rgb(71, 85, 105)),
         );
+        for tick in 0..=4 {
+            let frac = tick as f32 / 4.0;
+            let tx = left + frac * width;
+            let bp = win_s + ((win_e.saturating_sub(win_s)) as f32 * frac).round() as u64;
+            painter.line_segment(
+                [Pos2::new(tx, track_y - 4.0), Pos2::new(tx, track_y + 4.0)],
+                Stroke::new(1.0_f32, Color32::from_rgb(100, 116, 139)),
+            );
+            painter.text(
+                Pos2::new(tx, track_y - 28.0),
+                Align2::CENTER_CENTER,
+                format!("{:.2} Mb", bp as f64 / 1_000_000.0),
+                FontId::proportional(9.5),
+                Color32::from_rgb(148, 163, 184),
+            );
+        }
 
         let mut prev_cx = -999.0f32;
         let mut prev_stagger = false;
@@ -2247,7 +3393,7 @@ impl GenomeVaultApp {
             if ann.end < win_s || ann.start > win_e {
                 continue;
             }
-            let x0 = left + ((ann.start.saturating_sub(win_s)) as f32 / span) * width;
+            let x0 = left + ((ann.start.max(win_s).saturating_sub(win_s)) as f32 / span) * width;
             let x1 = left + ((ann.end.min(win_e).saturating_sub(win_s)) as f32 / span) * width;
             let box_rect = Rect::from_min_size(
                 Pos2::new(x0, track_y - 14.0),
@@ -2262,11 +3408,30 @@ impl GenomeVaultApp {
             prev_cx = cx;
             prev_stagger = stagger;
 
-            painter.rect_filled(box_rect, CornerRadius::same(5), Color32::from_rgb(20, 184, 166));
-            let ly = if stagger {
-                box_rect.bottom() + 10.0
+            if ann.exons.len() > 1 {
+                painter.line_segment(
+                    [Pos2::new(box_rect.left(), track_y), Pos2::new(box_rect.right(), track_y)],
+                    Stroke::new(2.0_f32, Color32::from_rgb(20, 184, 166)),
+                );
+                for &(es, ee) in &ann.exons {
+                    if ee < win_s || es > win_e {
+                        continue;
+                    }
+                    let ex0 = left + ((es.max(win_s).saturating_sub(win_s)) as f32 / span) * width;
+                    let ex1 = left + ((ee.min(win_e).saturating_sub(win_s)) as f32 / span) * width;
+                    let er = Rect::from_min_size(
+                        Pos2::new(ex0, track_y - 12.0),
+                        Vec2::new((ex1 - ex0).max(6.0), 24.0),
+                    );
+                    painter.rect_filled(er, CornerRadius::same(3), Color32::from_rgb(20, 184, 166));
+                }
             } else {
-                box_rect.top() - 10.0
+                painter.rect_filled(box_rect, CornerRadius::same(5), Color32::from_rgb(20, 184, 166));
+            }
+            let ly = if stagger {
+                box_rect.bottom() + 12.0
+            } else {
+                box_rect.top() - 12.0
             };
             painter.text(
                 Pos2::new(cx, ly),
@@ -2275,6 +3440,14 @@ impl GenomeVaultApp {
                 FontId::proportional(12.0),
                 Color32::WHITE,
             );
+            if let Some(hp) = hover_pos {
+                if box_rect.expand(5.0).contains(hp) {
+                    *hover_tip = Some(format!(
+                        "{} ({}) | {}..{} ({}) | {}",
+                        ann.symbol, ann.feature_type, ann.start, ann.end, ann.strand.symbol(), ann.product
+                    ));
+                }
+            }
             if let Some(cp) = click_pos {
                 if box_rect.expand(5.0).contains(cp) {
                     *clicked_target = Some(InspectorTarget::Annotation(ann.clone()));
@@ -2287,20 +3460,51 @@ impl GenomeVaultApp {
             [Pos2::new(left, orth_y), Pos2::new(left + width, orth_y)],
             Stroke::new(2.0_f32, Color32::from_rgb(99, 102, 241)),
         );
+        let synteny_banner = if rec.orthologs.is_empty() {
+            format!(
+                "Synteny Track: 0 comparative ortholog links loaded for {}",
+                rec.accession
+            )
+        } else {
+            let mut targets: Vec<String> = Vec::new();
+            for o in &rec.orthologs {
+                let tag = format!("{} ({})", o.target_organism, o.target_accession);
+                if !targets.contains(&tag) {
+                    targets.push(tag);
+                }
+            }
+            format!(
+                "Comparative {} {} Synteny -> {}",
+                rec.organism,
+                rec.accession,
+                targets.join(" & ")
+            )
+        };
         painter.text(
             Pos2::new(left, orth_y + 18.0),
             Align2::LEFT_CENTER,
-            "Comparative Primate Chromosome 1 Ortholog Synteny (Pan troglodytes NC_072398.2 & Macaca mulatta Mmul_10)",
+            synteny_banner,
             FontId::proportional(11.5),
             Color32::from_rgb(165, 180, 252),
         );
 
+        let target_scale_len = rec
+            .orthologs
+            .iter()
+            .map(|o| o.target_end)
+            .max()
+            .unwrap_or(rec.length)
+            .max(rec.length)
+            .max(1) as f32;
+
+        let mut prev_orth_x = -999.0f32;
+        let mut orth_stagger = false;
         for orth in &rec.orthologs {
             if orth.query_end < win_s || orth.query_start > win_e {
                 continue;
             }
-            let qx = left + ((orth.query_start.saturating_sub(win_s)) as f32 / span) * width;
-            let tx = left + (orth.target_start as f32 / 235_000_000.0).clamp(0.0, 1.0) * width;
+            let qx = left + ((orth.query_start.max(win_s).saturating_sub(win_s)) as f32 / span) * width;
+            let tx = left + (orth.target_start as f32 / target_scale_len).clamp(0.0, 1.0) * width;
             let ribbon_col = if orth.inverted {
                 Color32::from_rgb(251, 146, 60)
             } else {
@@ -2312,54 +3516,162 @@ impl GenomeVaultApp {
             let node_rect = Rect::from_center_size(Pos2::new(tx, orth_y), Vec2::new(16.0, 14.0));
             painter.rect_filled(node_rect, CornerRadius::same(4), ribbon_col);
 
+            orth_stagger = if (tx - prev_orth_x).abs() < 64.0 {
+                !orth_stagger
+            } else {
+                false
+            };
+            prev_orth_x = tx;
+            let o_lbl_y = if orth_stagger { orth_y + 46.0 } else { orth_y + 34.0 };
+            painter.text(
+                Pos2::new(tx, o_lbl_y),
+                Align2::CENTER_CENTER,
+                &orth.gene_symbol,
+                FontId::proportional(10.0),
+                Color32::from_rgb(226, 232, 240),
+            );
+
+            if let Some(hp) = hover_pos {
+                if node_rect.expand(6.0).contains(hp) || p_bot.distance(hp) <= 14.0 {
+                    *hover_tip = Some(format!(
+                        "{} -> {} {} ({}..{}, {:.1}% ID{})",
+                        orth.gene_symbol,
+                        orth.target_organism,
+                        orth.target_accession,
+                        orth.target_start,
+                        orth.target_end,
+                        orth.identity_pct,
+                        if orth.inverted { ", Inverted" } else { "" }
+                    ));
+                }
+            }
             if let Some(cp) = click_pos {
                 if node_rect.expand(6.0).contains(cp) || p_bot.distance(cp) <= 14.0 {
                     *clicked_target = Some(InspectorTarget::Ortholog(orth.clone()));
                 }
             }
         }
+
+        if let Some(hp) = hover_pos {
+            if hp.x >= left && hp.x <= left + width && rect.contains(hp) {
+                painter.line_segment(
+                    [Pos2::new(hp.x, rect.top() + 72.0), Pos2::new(hp.x, orth_y + 10.0)],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 120)),
+                );
+                if hover_tip.is_none() {
+                    let bp = win_s + (((hp.x - left) / width) * span).round() as u64;
+                    *hover_tip = Some(format!("{} | Coordinate: {} bp", rec.accession, bp));
+                }
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_nucleotide_track(
         &self,
         painter: &Painter,
         rect: Rect,
         rec: &VaultRecord,
         click_pos: Option<Pos2>,
+        hover_pos: Option<Pos2>,
         clicked_target: &mut Option<InspectorTarget>,
+        hover_tip: &mut Option<String>,
     ) {
         let (win_s, win_e) = self.visible_bp_window(rec.length);
         let span = (win_e.saturating_sub(win_s).max(1)) as f32;
-        let left = rect.left() + 36.0;
-        let width = (rect.width() - 72.0).max(80.0);
-        let axis_y = rect.top() + 110.0;
+        let left = rect.left() + 48.0;
+        let width = (rect.width() - 84.0).max(80.0);
+        let axis_y = rect.top() + 92.0;
 
         painter.line_segment(
             [Pos2::new(left, axis_y), Pos2::new(left + width, axis_y)],
             Stroke::new(2.0_f32, Color32::from_rgb(100, 116, 139)),
         );
+        for tick in 0..=4 {
+            let frac = tick as f32 / 4.0;
+            let tx = left + frac * width;
+            let bp = win_s + ((win_e.saturating_sub(win_s)) as f32 * frac).round() as u64;
+            painter.line_segment(
+                [Pos2::new(tx, axis_y - 4.0), Pos2::new(tx, axis_y + 4.0)],
+                Stroke::new(1.0_f32, Color32::from_rgb(100, 116, 139)),
+            );
+            painter.text(
+                Pos2::new(tx, axis_y - 54.0),
+                Align2::CENTER_CENTER,
+                format!("{} bp", bp),
+                FontId::proportional(9.5),
+                Color32::from_rgb(148, 163, 184),
+            );
+        }
 
         for (idx, ann) in rec.annotations.iter().enumerate() {
             if ann.end < win_s || ann.start > win_e {
                 continue;
             }
-            let x0 = left + ((ann.start.max(win_s) - win_s) as f32 / span) * width;
-            let x1 = left + ((ann.end.min(win_e) - win_s) as f32 / span) * width;
-            let lane_y = axis_y + if idx % 2 == 0 { -34.0 } else { 18.0 };
+            let x0 = left + ((ann.start.max(win_s).saturating_sub(win_s)) as f32 / span) * width;
+            let x1 = left + ((ann.end.min(win_e).saturating_sub(win_s)) as f32 / span) * width;
+            let lane_y = axis_y + if idx % 2 == 0 { -34.0 } else { 16.0 };
             let f_col = match ann.feature_type.as_str() {
                 "CDS" => Color32::from_rgb(16, 185, 129),
                 "primer_bind" | "variation" => Color32::from_rgb(250, 204, 21),
                 _ => Color32::from_rgb(56, 189, 248),
             };
-            let f_rect = Rect::from_min_size(Pos2::new(x0, lane_y), Vec2::new((x1 - x0).max(12.0), 22.0));
-            painter.rect_filled(f_rect, CornerRadius::same(4), f_col);
+            let f_rect = Rect::from_min_size(
+                Pos2::new(x0, lane_y),
+                Vec2::new((x1 - x0).max(14.0), 22.0),
+            );
+            if ann.exons.len() > 1 {
+                let mid_y = f_rect.center().y;
+                painter.line_segment(
+                    [Pos2::new(f_rect.left(), mid_y), Pos2::new(f_rect.right(), mid_y)],
+                    Stroke::new(2.0_f32, f_col),
+                );
+                for &(es, ee) in &ann.exons {
+                    if ee < win_s || es > win_e {
+                        continue;
+                    }
+                    let ex0 = left + ((es.max(win_s).saturating_sub(win_s)) as f32 / span) * width;
+                    let ex1 = left + ((ee.min(win_e).saturating_sub(win_s)) as f32 / span) * width;
+                    let er = Rect::from_min_size(
+                        Pos2::new(ex0, lane_y),
+                        Vec2::new((ex1 - ex0).max(6.0), 22.0),
+                    );
+                    painter.rect_filled(er, CornerRadius::same(3), f_col);
+                }
+            } else {
+                painter.rect_filled(f_rect, CornerRadius::same(4), f_col);
+            }
+            let label = match ann.strand {
+                Strand::Forward => format!("{} >", ann.symbol),
+                Strand::Reverse => format!("< {}", ann.symbol),
+                Strand::Unstranded => ann.symbol.clone(),
+            };
             painter.text(
                 f_rect.center(),
                 Align2::CENTER_CENTER,
-                &ann.symbol,
-                FontId::proportional(11.0),
+                label,
+                FontId::proportional(10.5),
                 Color32::BLACK,
             );
+            if let Some(hp) = hover_pos {
+                if f_rect.expand(4.0).contains(hp) {
+                    let exon_info = if ann.exons.len() > 1 {
+                        format!(" [{} exons]", ann.exons.len())
+                    } else {
+                        String::new()
+                    };
+                    *hover_tip = Some(format!(
+                        "{} ({}) | {}..{} ({}){} | {}",
+                        ann.symbol,
+                        ann.feature_type,
+                        ann.start,
+                        ann.end,
+                        ann.strand.symbol(),
+                        exon_info,
+                        ann.product
+                    ));
+                }
+            }
             if let Some(cp) = click_pos {
                 if f_rect.expand(4.0).contains(cp) {
                     *clicked_target = Some(InspectorTarget::Annotation(ann.clone()));
@@ -2367,65 +3679,173 @@ impl GenomeVaultApp {
             }
         }
 
-        let gc_bins = compute_gc_skew_windows(&rec.sequence, 64);
-        let gc_y = rect.top() + 225.0;
-        for i in 0..gc_bins.len().saturating_sub(1) {
-            let x0 = left + (i as f32 / 64.0) * width;
-            let x1 = left + ((i + 1) as f32 / 64.0) * width;
-            let y0 = gc_y - (gc_bins[i].0 - 50.0) * 1.1;
-            let y1 = gc_y - (gc_bins[i + 1].0 - 50.0) * 1.1;
-            painter.line_segment(
-                [Pos2::new(x0, y0), Pos2::new(x1, y1)],
-                Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
+        // Window-aligned GC% plot with explicit 0 / 50 / 100% Y-axis ticks
+        let gc_top = rect.top() + 162.0;
+        let gc_bot = rect.top() + 248.0;
+        let gc_h = (gc_bot - gc_top).max(40.0);
+        let gc_mid = gc_top + gc_h * 0.5;
+        painter.text(
+            Pos2::new(left, gc_top - 12.0),
+            Align2::LEFT_CENTER,
+            format!("Window GC % ({}..{} bp)", win_s, win_e),
+            FontId::proportional(10.5),
+            Color32::from_rgb(125, 211, 252),
+        );
+        for (y, lbl, col) in [
+            (gc_top, "100%", Color32::from_rgb(30, 41, 59)),
+            (gc_mid, "50%", Color32::from_rgb(51, 65, 85)),
+            (gc_bot, "0%", Color32::from_rgb(30, 41, 59)),
+        ] {
+            painter.line_segment([Pos2::new(left, y), Pos2::new(left + width, y)], Stroke::new(1.0_f32, col));
+            painter.text(
+                Pos2::new(left - 6.0, y),
+                Align2::RIGHT_CENTER,
+                lbl,
+                FontId::proportional(9.5),
+                Color32::from_rgb(148, 163, 184),
             );
         }
 
-        if win_e - win_s <= 180 && (win_e as usize) <= rec.sequence.len() {
-            let sub_dna = &rec.sequence[(win_s as usize - 1)..(win_e as usize)];
-            let aa0 = translate_dna_frame(sub_dna, 0);
+        let seq_offset = rec.sequence_offset.max(1);
+        let seq_end = seq_offset.saturating_add(rec.sequence.len().saturating_sub(1) as u64);
+        let mut cursor_gc_text = String::new();
+        if !rec.sequence.is_empty() && win_e >= seq_offset && win_s <= seq_end {
+            let sub_s = win_s.max(seq_offset);
+            let sub_e = win_e.min(seq_end);
+            let ls = (sub_s - seq_offset) as usize;
+            let le = ((sub_e - seq_offset + 1) as usize).min(rec.sequence.len());
+            if le > ls {
+                let win_seq = &rec.sequence[ls..le];
+                let num_bins = 64usize.min(win_seq.len().max(1));
+                let gc_bins = compute_gc_skew_windows(win_seq, num_bins);
+                let x_off = left + ((sub_s - win_s) as f32 / span) * width;
+                let x_span = ((sub_e - sub_s + 1) as f32 / span) * width;
+                let n = gc_bins.len().max(1) as f32;
+                for i in 0..gc_bins.len().saturating_sub(1) {
+                    let x0 = x_off + ((i as f32 + 0.5) / n) * x_span;
+                    let x1 = x_off + ((i as f32 + 1.5) / n) * x_span;
+                    let y0 = gc_bot - (gc_bins[i].0.clamp(0.0, 100.0) / 100.0) * gc_h;
+                    let y1 = gc_bot - (gc_bins[i + 1].0.clamp(0.0, 100.0) / 100.0) * gc_h;
+                    painter.line_segment(
+                        [Pos2::new(x0, y0), Pos2::new(x1, y1)],
+                        Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
+                    );
+                }
+                if let Some(hp) = hover_pos {
+                    if hp.x >= x_off && hp.x <= x_off + x_span && !gc_bins.is_empty() {
+                        let frac = ((hp.x - x_off) / x_span.max(1.0)).clamp(0.0, 0.999);
+                        let b_idx = (frac * gc_bins.len() as f32) as usize;
+                        cursor_gc_text = format!(" | GC: {:.1}%", gc_bins[b_idx].0);
+                    }
+                }
+            }
+        } else {
             painter.text(
-                Pos2::new(left, rect.bottom() - 48.0),
+                Pos2::new(left + 10.0, gc_mid),
                 Align2::LEFT_CENTER,
-                format!("5'- {} -3'", sub_dna),
-                FontId::monospace(11.0),
-                Color32::from_rgb(167, 243, 208),
+                "GC% window outside locally cached sequence — click 'Fetch Live Region' to inspect.",
+                FontId::proportional(10.5),
+                Color32::GRAY,
             );
-            painter.text(
-                Pos2::new(left, rect.bottom() - 26.0),
-                Align2::LEFT_CENTER,
-                format!("AA (+1): {}", aa0),
-                FontId::monospace(11.0),
-                Color32::from_rgb(253, 224, 71),
-            );
+        }
+
+        // All 3 reading frames (+1, +2, +3) when zoomed to <= 180 bp
+        if win_e - win_s <= 180 && win_s >= seq_offset && win_e <= seq_end {
+            let ls = (win_s - seq_offset) as usize;
+            let le = ((win_e - seq_offset + 1) as usize).min(rec.sequence.len());
+            if le >= ls + 3 {
+                let sub_dna = &rec.sequence[ls..le];
+                let aa0 = translate_dna_frame_with_table(sub_dna, 0, self.genetic_code);
+                let aa1 = translate_dna_frame_with_table(sub_dna, 1, self.genetic_code);
+                let aa2 = translate_dna_frame_with_table(sub_dna, 2, self.genetic_code);
+                painter.text(
+                    Pos2::new(left, rect.bottom() - 80.0),
+                    Align2::LEFT_CENTER,
+                    format!("5'- {} -3'", sub_dna),
+                    FontId::monospace(11.0),
+                    Color32::from_rgb(167, 243, 208),
+                );
+                painter.text(
+                    Pos2::new(left, rect.bottom() - 60.0),
+                    Align2::LEFT_CENTER,
+                    format!("AA (+1) [{}]: {}", self.genetic_code.label(), aa0),
+                    FontId::monospace(11.0),
+                    Color32::from_rgb(253, 224, 71),
+                );
+                painter.text(
+                    Pos2::new(left, rect.bottom() - 42.0),
+                    Align2::LEFT_CENTER,
+                    format!("AA (+2): {}", aa1),
+                    FontId::monospace(11.0),
+                    Color32::from_rgb(125, 211, 252),
+                );
+                painter.text(
+                    Pos2::new(left, rect.bottom() - 24.0),
+                    Align2::LEFT_CENTER,
+                    format!("AA (+3): {}", aa2),
+                    FontId::monospace(11.0),
+                    Color32::from_rgb(196, 181, 253),
+                );
+            }
+        }
+
+        if let Some(hp) = hover_pos {
+            if hp.x >= left && hp.x <= left + width && rect.contains(hp) {
+                painter.line_segment(
+                    [Pos2::new(hp.x, rect.top() + 28.0), Pos2::new(hp.x, gc_bot + 6.0)],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 120)),
+                );
+                if hover_tip.is_none() {
+                    let bp = win_s + (((hp.x - left) / width) * span).round() as u64;
+                    *hover_tip = Some(format!("{} | Position: {} bp{}", rec.accession, bp, cursor_gc_text));
+                }
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_protein_architecture(
         &self,
         painter: &Painter,
         rect: Rect,
         rec: &VaultRecord,
         click_pos: Option<Pos2>,
+        hover_pos: Option<Pos2>,
         clicked_target: &mut Option<InspectorTarget>,
+        hover_tip: &mut Option<String>,
     ) {
         let (win_s, win_e) = self.visible_bp_window(rec.length);
         let span = (win_e.saturating_sub(win_s).max(1)) as f32;
-        let left = rect.left() + 36.0;
-        let width = (rect.width() - 72.0).max(80.0);
-        let backbone_y = rect.top() + 105.0;
+        let left = rect.left() + 48.0;
+        let width = (rect.width() - 84.0).max(80.0);
+        let backbone_y = rect.top() + 108.0;
 
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(left, backbone_y - 4.0), Vec2::new(width, 8.0)),
             CornerRadius::same(4),
             Color32::from_rgb(71, 85, 105),
         );
+        for tick in 0..=4 {
+            let frac = tick as f32 / 4.0;
+            let tx = left + frac * width;
+            let aa_pos = win_s + ((win_e.saturating_sub(win_s)) as f32 * frac).round() as u64;
+            painter.text(
+                Pos2::new(tx, backbone_y + 26.0),
+                Align2::CENTER_CENTER,
+                format!("{} aa", aa_pos),
+                FontId::proportional(9.5),
+                Color32::from_rgb(148, 163, 184),
+            );
+        }
 
+        let mut prev_pin_x = -999.0f32;
+        let mut pin_stagger = false;
         for ann in &rec.annotations {
             if ann.end < win_s || ann.start > win_e {
                 continue;
             }
-            let x0 = left + ((ann.start.max(win_s) - win_s) as f32 / span) * width;
-            let x1 = left + ((ann.end.min(win_e) - win_s) as f32 / span) * width;
+            let x0 = left + ((ann.start.max(win_s).saturating_sub(win_s)) as f32 / span) * width;
+            let x1 = left + ((ann.end.min(win_e).saturating_sub(win_s)) as f32 / span) * width;
             if ann.feature_type == "Site" {
                 let pin_pos = Pos2::new(0.5 * (x0 + x1), backbone_y - 34.0);
                 painter.line_segment(
@@ -2433,6 +3853,32 @@ impl GenomeVaultApp {
                     Stroke::new(2.0_f32, Color32::from_rgb(244, 63, 94)),
                 );
                 painter.circle_filled(pin_pos, 6.0, Color32::from_rgb(244, 63, 94));
+                pin_stagger = if (pin_pos.x - prev_pin_x).abs() < 90.0 {
+                    !pin_stagger
+                } else {
+                    false
+                };
+                prev_pin_x = pin_pos.x;
+                let lbl_y = if pin_stagger {
+                    pin_pos.y - 26.0
+                } else {
+                    pin_pos.y - 14.0
+                };
+                painter.text(
+                    Pos2::new(pin_pos.x, lbl_y),
+                    Align2::CENTER_CENTER,
+                    &ann.symbol,
+                    FontId::proportional(10.5),
+                    Color32::from_rgb(254, 205, 211),
+                );
+                if let Some(hp) = hover_pos {
+                    if pin_pos.distance(hp) <= 12.0 {
+                        *hover_tip = Some(format!(
+                            "Site {} | aa {}..{} | {}",
+                            ann.symbol, ann.start, ann.end, ann.product
+                        ));
+                    }
+                }
                 if let Some(cp) = click_pos {
                     if pin_pos.distance(cp) <= 10.0 {
                         *clicked_target = Some(InspectorTarget::Annotation(ann.clone()));
@@ -2457,6 +3903,14 @@ impl GenomeVaultApp {
                     FontId::proportional(11.5),
                     Color32::WHITE,
                 );
+                if let Some(hp) = hover_pos {
+                    if d_rect.expand(4.0).contains(hp) {
+                        *hover_tip = Some(format!(
+                            "{} ({}) | aa {}..{} | {}",
+                            ann.symbol, ann.feature_type, ann.start, ann.end, ann.product
+                        ));
+                    }
+                }
                 if let Some(cp) = click_pos {
                     if d_rect.expand(4.0).contains(cp) {
                         *clicked_target = Some(InspectorTarget::Annotation(ann.clone()));
@@ -2466,25 +3920,87 @@ impl GenomeVaultApp {
         }
 
         let hydro = compute_kyte_doolittle_profile(&rec.sequence, 9);
-        let hy_mid = rect.top() + 235.0;
-        painter.line_segment(
-            [Pos2::new(left, hy_mid), Pos2::new(left + width, hy_mid)],
-            Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)),
+        let hy_mid = rect.top() + 245.0;
+        let hy_scale = 12.0_f32;
+        let y_pos45 = hy_mid - 4.5 * hy_scale;
+        let y_tm = hy_mid - 1.6 * hy_scale;
+        let y_neg45 = hy_mid + 4.5 * hy_scale;
+
+        painter.text(
+            Pos2::new(left, y_pos45 - 12.0),
+            Align2::LEFT_CENTER,
+            "Kyte-Doolittle Hydropathy (9-aa window)",
+            FontId::proportional(10.5),
+            Color32::from_rgb(253, 224, 71),
         );
+        for (y, lbl, col) in [
+            (y_pos45, "+4.5", Color32::from_rgb(30, 41, 59)),
+            (hy_mid, "0.0", Color32::from_rgb(51, 65, 85)),
+            (y_neg45, "-4.5", Color32::from_rgb(30, 41, 59)),
+        ] {
+            painter.line_segment([Pos2::new(left, y), Pos2::new(left + width, y)], Stroke::new(1.0_f32, col));
+            painter.text(
+                Pos2::new(left - 6.0, y),
+                Align2::RIGHT_CENTER,
+                lbl,
+                FontId::proportional(9.5),
+                Color32::from_rgb(148, 163, 184),
+            );
+        }
+        // +1.6 Transmembrane (TM) hydrophobic helix threshold line
+        painter.line_segment(
+            [Pos2::new(left, y_tm), Pos2::new(left + width, y_tm)],
+            Stroke::new(1.2_f32, Color32::from_rgb(249, 115, 22)),
+        );
+        painter.text(
+            Pos2::new(left - 6.0, y_tm),
+            Align2::RIGHT_CENTER,
+            "+1.6",
+            FontId::proportional(9.5),
+            Color32::from_rgb(251, 146, 60),
+        );
+        painter.text(
+            Pos2::new(left + width, y_tm - 9.0),
+            Align2::RIGHT_CENTER,
+            "+1.6 TM threshold",
+            FontId::proportional(9.5),
+            Color32::from_rgb(251, 146, 60),
+        );
+
         let s_idx = (win_s as usize).saturating_sub(1);
         let e_idx = (win_e as usize).min(hydro.len());
         if e_idx > s_idx + 1 {
             for i in s_idx..(e_idx - 1) {
-                let x0 = left + ((i - s_idx) as f32 / span) * width;
-                let x1 = left + ((i + 1 - s_idx) as f32 / span) * width;
-                let y0 = hy_mid - hydro[i] * 12.0;
-                let y1 = hy_mid - hydro[i + 1] * 12.0;
-                let col = if hydro[i] >= 0.0 {
+                let x0 = left + (((i as u64 + 1).saturating_sub(win_s)) as f32 / span) * width;
+                let x1 = left + (((i as u64 + 2).saturating_sub(win_s)) as f32 / span) * width;
+                let y0 = hy_mid - hydro[i] * hy_scale;
+                let y1 = hy_mid - hydro[i + 1] * hy_scale;
+                let col = if hydro[i] >= 1.6 {
+                    Color32::from_rgb(251, 146, 60)
+                } else if hydro[i] >= 0.0 {
                     Color32::from_rgb(250, 204, 21)
                 } else {
                     Color32::from_rgb(56, 189, 248)
                 };
                 painter.line_segment([Pos2::new(x0, y0), Pos2::new(x1, y1)], Stroke::new(2.0_f32, col));
+            }
+        }
+
+        if let Some(hp) = hover_pos {
+            if hp.x >= left && hp.x <= left + width && rect.contains(hp) {
+                painter.line_segment(
+                    [Pos2::new(hp.x, rect.top() + 28.0), Pos2::new(hp.x, y_neg45 + 6.0)],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 120)),
+                );
+                if hover_tip.is_none() {
+                    let aa_pos = win_s + (((hp.x - left) / width) * span).round() as u64;
+                    let idx = (aa_pos as usize).saturating_sub(1);
+                    let kd_txt = hydro
+                        .get(idx)
+                        .map(|v| format!(" | KD: {:+.2}", v))
+                        .unwrap_or_default();
+                    *hover_tip = Some(format!("{} | Residue {} aa{}", rec.accession, aa_pos, kd_txt));
+                }
             }
         }
     }

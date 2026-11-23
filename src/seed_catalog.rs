@@ -99,6 +99,7 @@ fn seed_human_cox1_nucleotide_cds() -> VaultRecord {
                 ("gene_synonym".into(), "COX1; COI; CO1".into()),
                 ("protein_id".into(), "YP_003024028.1".into()),
             ],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/gtr/genes/4512".into(),
         },
         AnnotationFeature {
@@ -116,6 +117,7 @@ fn seed_human_cox1_nucleotide_cds() -> VaultRecord {
             cytoband: None,
             note: "Conserved conspecific barcode segment on MT-CO1".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.alliancegenome.org/gene/HGNC:7419".into(),
         },
         AnnotationFeature {
@@ -133,6 +135,7 @@ fn seed_human_cox1_nucleotide_cds() -> VaultRecord {
             cytoband: None,
             note: "Includes NC_012920.1:g.5961C>A (nt 58 of CDS) and T6459C (nt 556 of CDS)".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/gtr/genes/4512".into(),
         },
     ];
@@ -185,6 +188,7 @@ fn seed_human_cox1_protein() -> VaultRecord {
             cytoband: None,
             note: "Terminal respiratory chain Complex IV proton-pumping subunit (UniProt P00395; 57,041 Da); stabilized by COA3 and SMIM20/MITRAC7".into(),
             qualifiers: vec![("uniprot".into(), "P00395".into())],
+            exons: Vec::new(),
             source_url: "https://www.uniprot.org/uniprotkb/P00395/entry".into(),
         },
         AnnotationFeature {
@@ -202,6 +206,7 @@ fn seed_human_cox1_protein() -> VaultRecord {
             cytoband: None,
             note: "Reported UniProt P00395 heteroplasmic missense variants affecting Complex IV heme reduction".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.uniprot.org/uniprotkb/P00395/publications".into(),
         },
     ];
@@ -296,6 +301,7 @@ fn seed_human_genome_map_grch38() -> VaultRecord {
             cytoband: Some("1p36.22".into()),
             note: "Reference variant NC_000001.11:g.11796321G>A (NM_005957.5:c.665C>T)".into(),
             qualifiers: vec![("chromosome".into(), "1".into())],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/clinvar/RCV006707576.1/".into(),
         },
         AnnotationFeature {
@@ -313,6 +319,7 @@ fn seed_human_genome_map_grch38() -> VaultRecord {
             cytoband: Some("17p13.1".into()),
             note: "Canonical mRNA NM_000546.6 (2,512 bp)".into(),
             qualifiers: vec![("chromosome".into(), "17".into())],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/nuccore/NM_000546".into(),
         },
         AnnotationFeature {
@@ -330,6 +337,7 @@ fn seed_human_genome_map_grch38() -> VaultRecord {
             cytoband: Some("22q13.33".into()),
             note: "GRCh38.p14 region chr22:50663907-50764925".into(),
             qualifiers: vec![("chromosome".into(), "22".into())],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/grc/human/data".into(),
         },
         AnnotationFeature {
@@ -347,6 +355,7 @@ fn seed_human_genome_map_grch38() -> VaultRecord {
             cytoband: Some("Xq24".into()),
             note: "Verified GRCh38.p14 X-linked region".into(),
             qualifiers: vec![("chromosome".into(), "X".into())],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/grc/human/data".into(),
         },
     ];
@@ -461,6 +470,7 @@ fn seed_primate_chr1_human_orthologs() -> VaultRecord {
             cytoband: Some("1p36.22".into()),
             note: "Contains ClinVar reference variant NC_000001.11:g.11796321G>A (rs1801133 / C677T)".into(),
             qualifiers: vec![("HGVS".into(), "NC_000001.11:g.11796321G>A".into())],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/clinvar/RCV006707576.1/".into(),
         },
         AnnotationFeature {
@@ -478,6 +488,7 @@ fn seed_primate_chr1_human_orthologs() -> VaultRecord {
             cytoband: Some("1p32.3".into()),
             note: "Conserved primate Chromosome 1 LDLR regulation locus (~25.4 kb span)".into(),
             qualifiers: vec![("span_bp".into(), "25406".into())],
+            exons: Vec::new(),
             source_url: "https://www.frontiersin.org/journals/medicine/articles/10.3389/fmed.2025.1620405/full".into(),
         },
         AnnotationFeature {
@@ -495,6 +506,7 @@ fn seed_primate_chr1_human_orthologs() -> VaultRecord {
             cytoband: Some("1p31.3".into()),
             note: "Verified GRCh38 alleles NC_000001.11:g.68438191T>G, g.68438970G>A, and g.68444795A>G".into(),
             qualifiers: vec![("transcript".into(), "NM_000329.3".into())],
+            exons: Vec::new(),
             source_url: "https://reg.clinicalgenome.org/redmine/projects/registry/genboree_registry/by_caid?caid=CA340748173".into(),
         },
         AnnotationFeature {
@@ -512,6 +524,7 @@ fn seed_primate_chr1_human_orthologs() -> VaultRecord {
             cytoband: Some("1q21.1".into()),
             note: "Split onto 1q21.1 by the human-specific pericentric inversion (1p11.2-1q21.3); >99.1% identity to ancestral NOTCH2".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC11956922/".into(),
         },
         AnnotationFeature {
@@ -529,6 +542,7 @@ fn seed_primate_chr1_human_orthologs() -> VaultRecord {
             cytoband: Some("1q31.2".into()),
             note: "Verified GRCh38 exon 8 coordinate NC_000001.11:g.193147955C>T".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "http://inc.gob.ar/sither/variants/0000010982".into(),
         },
     ];
@@ -663,6 +677,7 @@ fn seed_methanocaldococcus_jannaschii_circular() -> VaultRecord {
             cytoband: None,
             note: "Complete circular chromosome NC_000909.1 (1,664,970 bp; 31.5% GC)".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000091665".into(),
         },
         AnnotationFeature {
@@ -680,6 +695,7 @@ fn seed_methanocaldococcus_jannaschii_circular() -> VaultRecord {
             cytoband: None,
             note: "Homologous affinity-tagged overexpression target in M. jannaschii BM31".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.01256/full".into(),
         },
         AnnotationFeature {
@@ -697,6 +713,7 @@ fn seed_methanocaldococcus_jannaschii_circular() -> VaultRecord {
             cytoband: None,
             note: "Confers sulfite resistance and sulfite-as-sole-sulfur utilization".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.01256/full".into(),
         },
         AnnotationFeature {
@@ -714,6 +731,7 @@ fn seed_methanocaldococcus_jannaschii_circular() -> VaultRecord {
             cytoband: None,
             note: "Driven by strong 282 bp PflaB1B2 archaellin operon promoter".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.01256/full".into(),
         },
     ];
@@ -765,6 +783,7 @@ fn seed_haloferax_volcanii_circular() -> VaultRecord {
             cytoband: None,
             note: "Multi-origin halophilic archaeon chromosome (oriC1, oriC2/orc5, oriC3)".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://academic.oup.com/mbe/article/35/8/1855/4972485".into(),
         },
         AnnotationFeature {
@@ -782,6 +801,7 @@ fn seed_haloferax_volcanii_circular() -> VaultRecord {
             cytoband: None,
             note: "Conserved haloarchaeal oxidative-response regulator".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.molbiolcell.org/doi/10.1091/mbc.E24-11-0505".into(),
         },
         AnnotationFeature {
@@ -799,6 +819,7 @@ fn seed_haloferax_volcanii_circular() -> VaultRecord {
             cytoband: None,
             note: "Halophilic intracellular ion-coupled purine biosynthesis enzyme".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.biorxiv.org/content/10.64898/2026.07.06.735356v2.full-text".into(),
         },
     ];
@@ -850,6 +871,7 @@ fn seed_human_mitochondrion_circular() -> VaultRecord {
             cytoband: None,
             note: "Origin-spanning regulatory control region on rCRS NC_012920.1".into(),
             qualifiers: vec![("origin_wrap".into(), "true".into())],
+            exons: Vec::new(),
             source_url: "https://www.biorxiv.org/content/10.1101/2022.12.16.520778v1.full-text".into(),
         },
         AnnotationFeature {
@@ -867,6 +889,7 @@ fn seed_human_mitochondrion_circular() -> VaultRecord {
             cytoband: None,
             note: "Contains verified forward primer CACCCAAGAACAGGGTTTGT around nt 3313".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC12271232/".into(),
         },
         AnnotationFeature {
@@ -884,6 +907,7 @@ fn seed_human_mitochondrion_circular() -> VaultRecord {
             cytoband: None,
             note: "Encodes 513 aa COX1 (UniProt P00395); primary vertebrate COI DNA barcode".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/gtr/genes/4512".into(),
         },
         AnnotationFeature {
@@ -901,6 +925,7 @@ fn seed_human_mitochondrion_circular() -> VaultRecord {
             cytoband: None,
             note: "Verified rCRS coordinates 8573..9207".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC12271232/".into(),
         },
         AnnotationFeature {
@@ -918,6 +943,7 @@ fn seed_human_mitochondrion_circular() -> VaultRecord {
             cytoband: None,
             note: "Verified rCRS coordinates 14747..15887".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC12271232/".into(),
         },
     ];
@@ -969,6 +995,7 @@ fn seed_tp53_nucleotide_mrna() -> VaultRecord {
             cytoband: Some("17p13.1".into()),
             note: "Upstream of canonical 393-aa p53 translation start".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/nuccore/NM_000546".into(),
         },
         AnnotationFeature {
@@ -986,6 +1013,7 @@ fn seed_tp53_nucleotide_mrna() -> VaultRecord {
             cytoband: Some("17p13.1".into()),
             note: "1,182 nt coding sequence; ClinVar c.536A>G (p.His179Arg) maps inside DBD".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/clinvar/variation/VCV000376606".into(),
         },
         AnnotationFeature {
@@ -1003,6 +1031,7 @@ fn seed_tp53_nucleotide_mrna() -> VaultRecord {
             cytoband: Some("17p13.1".into()),
             note: "Verified NM_000546.6 primer pair 1 (Tm 58.3 C)".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.vigyanllm.in/gene-prefers/tp53-primer-design".into(),
         },
         AnnotationFeature {
@@ -1020,6 +1049,7 @@ fn seed_tp53_nucleotide_mrna() -> VaultRecord {
             cytoband: Some("17p13.1".into()),
             note: "Contains verified amplicon 1736..1891".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/nuccore/NM_000546".into(),
         },
     ];
@@ -1071,6 +1101,7 @@ fn seed_p53_protein_domains() -> VaultRecord {
             cytoband: None,
             note: "Recruits transcriptional machinery to pro-apoptotic target promoters".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.uniprot.org/uniprotkb/P04637/entry".into(),
         },
         AnnotationFeature {
@@ -1088,6 +1119,7 @@ fn seed_p53_protein_domains() -> VaultRecord {
             cytoband: None,
             note: "Harbors >80% of oncogenic missense mutations including R175H & H179R".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.uniprot.org/uniprotkb/P04637/entry".into(),
         },
         AnnotationFeature {
@@ -1105,6 +1137,7 @@ fn seed_p53_protein_domains() -> VaultRecord {
             cytoband: None,
             note: "ClinVar VCV000376606 (p.His179Arg) & structural R175H site".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.ncbi.nlm.nih.gov/clinvar/variation/VCV000376606".into(),
         },
         AnnotationFeature {
@@ -1122,6 +1155,7 @@ fn seed_p53_protein_domains() -> VaultRecord {
             cytoband: None,
             note: "Stabilized by Arg337-Asp352 salt bridge".into(),
             qualifiers: vec![],
+            exons: Vec::new(),
             source_url: "https://www.uniprot.org/uniprotkb/P04637/entry".into(),
         },
     ];
