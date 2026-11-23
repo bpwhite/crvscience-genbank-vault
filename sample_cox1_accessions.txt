@@ -1,0 +1,6 @@
+# Sample NCBI Accession Batch for GenBankVault v1.1.0
+NC_012920.1_COX1
+YP_003024028.1
+NC_012920.1
+NM_000546.6
+NP_000537.3

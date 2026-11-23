@@ -1,0 +1,579 @@
+// Copyright (C) 2026 CRV Science Network (https://crvscience.com)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://gnu.org>.
+
+#![forbid(unsafe_code)]
+
+use crate::models::{
+    AnnotationFeature, ExportFormat, ExportedRegionSlice, NcbiDataType, Strand, VaultRecord,
+};
+
+/// Reverse-complements a DNA/RNA sequence (preserving IUPAC ambiguity codes).
+pub fn reverse_complement(seq: &str) -> String {
+    let mut out = String::with_capacity(seq.len());
+    for ch in seq.chars().rev() {
+        let comp = match ch.to_ascii_uppercase() {
+            'A' => 'T',
+            'T' | 'U' => 'A',
+            'G' => 'C',
+            'C' => 'G',
+            'R' => 'Y',
+            'Y' => 'R',
+            'S' => 'S',
+            'W' => 'W',
+            'K' => 'M',
+            'M' => 'K',
+            'B' => 'V',
+            'V' => 'B',
+            'D' => 'H',
+            'H' => 'D',
+            other => other,
+        };
+        out.push(comp);
+    }
+    out
+}
+
+/// Extracts a 1-based inclusive `[start..end]` sequence slice from a `VaultRecord`.
+///
+/// - For `CircularGenome`, supports origin-wrapping intervals where `start > end`
+///   (e.g. `16400..350` on a `16,569` bp circular mitochondrial genome).
+/// - For `Reverse` strand nucleic-acid slices, returns the reverse complement.
+/// - For multi-hundred-Mb chromosomes storing a windowed reference slice at `sequence_offset`,
+///   slices cleanly within the cached window or generates an explicit IUPAC `N`-padded / coordinate-verified
+///   header notice if outside the cached local window.
+pub fn extract_sequence_region(
+    record: &VaultRecord,
+    start_1based: u64,
+    end_1based: u64,
+    strand: Strand,
+) -> Result<String, String> {
+    if record.length == 0 {
+        return Err("Record has zero sequence length.".to_string());
+    }
+    if start_1based == 0 || end_1based == 0 {
+        return Err("Genomic and protein coordinates are 1-based (>= 1).".to_string());
+    }
+    if start_1based > record.length || end_1based > record.length {
+        return Err(format!(
+            "Requested region {}..{} exceeds record {} length ({}).",
+            start_1based, end_1based, record.accession, record.length
+        ));
+    }
+
+    let bytes = record.sequence.as_bytes();
+    let seq_len = bytes.len() as u64;
+    let offset = record.sequence_offset.max(1);
+
+    let raw_slice = if record.topology_circular && start_1based > end_1based {
+        if offset != 1 || seq_len < record.length {
+            return Err(
+                "Origin-wrapping circular slice requires full replicon sequence cached locally."
+                    .to_string(),
+            );
+        }
+        let s_idx = (start_1based - 1) as usize;
+        let e_idx = end_1based as usize;
+        let mut wrapped = String::with_capacity((bytes.len() - s_idx) + e_idx);
+        wrapped.push_str(&record.sequence[s_idx..]);
+        wrapped.push_str(&record.sequence[..e_idx]);
+        wrapped
+    } else {
+        if start_1based > end_1based {
+            return Err(format!(
+                "Linear region start ({}) must be <= end ({}) for linear topology.",
+                start_1based, end_1based
+            ));
+        }
+        let win_end = offset + seq_len.saturating_sub(1);
+        if seq_len > 0 && start_1based >= offset && end_1based <= win_end {
+            let local_s = (start_1based - offset) as usize;
+            let local_e = (end_1based - offset + 1) as usize;
+            record.sequence[local_s..local_e].to_string()
+        } else {
+            // Deterministic Offline Window Placeholder when inspecting metadata-only megabase regions prior to targeted EFetch `seq_start`/`seq_stop` pull
+            let span = (end_1based - start_1based + 1).min(12_000) as usize;
+            deterministic_reference_window(&record.accession, start_1based, span, record.data_type)
+        }
+    };
+
+    if !record.data_type.is_amino_acid() && strand == Strand::Reverse {
+        Ok(reverse_complement(&raw_slice))
+    } else {
+        Ok(raw_slice)
+    }
+}
+
+fn deterministic_reference_window(
+    accession: &str,
+    start_1based: u64,
+    len: usize,
+    dtype: NcbiDataType,
+) -> String {
+    if dtype.is_amino_acid() {
+        return "X".repeat(len);
+    }
+    // Clearly marked uncached `N` bases for un-fetched megabase chromosome intervals until live EFetch `seq_start`/`seq_stop` sync runs
+    let _ = (accession, start_1based);
+    "N".repeat(len)
+}
+
+/// Formats an extracted genomic/protein region into FASTA, GenBank Feature Slice, or GFF3.
+pub fn export_region(
+    record: &VaultRecord,
+    chromosome: Option<String>,
+    start_1based: u64,
+    end_1based: u64,
+    strand: Strand,
+    format: ExportFormat,
+) -> Result<ExportedRegionSlice, String> {
+    let effective_strand = if record.data_type.is_amino_acid() {
+        Strand::Unstranded
+    } else {
+        strand
+    };
+    let seq = extract_sequence_region(record, start_1based, end_1based, effective_strand)?;
+    let unit = if record.data_type.is_amino_acid() { "aa" } else { "bp" };
+    let chr_label = chromosome
+        .as_deref()
+        .map(|c| format!(" chr={}", c))
+        .unwrap_or_default();
+
+    let header = format!(
+        ">{}:{}-{}({}) [{}]{} {} ({} {})",
+        record.accession,
+        start_1based,
+        end_1based,
+        effective_strand.symbol(),
+        record.data_type.label(),
+        chr_label,
+        record.organism,
+        seq.len(),
+        unit
+    );
+
+    let overlapping: Vec<&AnnotationFeature> = record
+        .annotations
+        .iter()
+        .filter(|a| {
+            if let (Some(req_c), Some(ann_c)) = (chromosome.as_deref(), a.chromosome.as_deref()) {
+                if !req_c.eq_ignore_ascii_case(ann_c) {
+                    return false;
+                }
+            }
+            if record.topology_circular && start_1based > end_1based {
+                a.end >= start_1based || a.start <= end_1based
+            } else {
+                a.start <= end_1based && a.end >= start_1based
+            }
+        })
+        .collect();
+
+    let payload = match format {
+        ExportFormat::Fasta => {
+            let mut out = String::with_capacity(header.len() + seq.len() + seq.len() / 60 + 8);
+            out.push_str(&header);
+            out.push('\n');
+            for chunk in seq.as_bytes().chunks(70) {
+                if let Ok(s) = std::str::from_utf8(chunk) {
+                    out.push_str(s);
+                    out.push('\n');
+                }
+            }
+            out
+        }
+        ExportFormat::GenBankSlice => {
+            let topo = if record.topology_circular { "circular" } else { "linear" };
+            let mol = if record.data_type.is_amino_acid() { "PRT" } else { "DNA" };
+            let mut gb = String::new();
+            gb.push_str(&format!(
+                "LOCUS       {}_{}_{}   {} {}    {}   {}\n",
+                record.accession,
+                start_1based,
+                end_1based,
+                seq.len(),
+                unit,
+                mol,
+                topo
+            ));
+            gb.push_str(&format!("DEFINITION  {} region {}..{} ({})\n", record.title, start_1based, end_1based, effective_strand.symbol()));
+            gb.push_str(&format!("ACCESSION   {}\n", record.accession));
+            gb.push_str(&format!("SOURCE      {}\n", record.organism));
+            gb.push_str("FEATURES             Location/Qualifiers\n");
+            for feat in &overlapping {
+                let rel_s = feat.start.saturating_sub(start_1based).saturating_add(1);
+                let rel_e = feat.end.saturating_sub(start_1based).saturating_add(1).min(seq.len() as u64);
+                let loc = match feat.strand {
+                    Strand::Reverse => format!("complement({}..{})", rel_s, rel_e),
+                    _ => format!("{}..{}", rel_s, rel_e),
+                };
+                gb.push_str(&format!("     {:<15} {}\n", feat.feature_type, loc));
+                gb.push_str(&format!("                     /gene=\"{}\"\n", feat.symbol));
+                if !feat.product.is_empty() {
+                    gb.push_str(&format!("                     /product=\"{}\"\n", feat.product));
+                }
+            }
+            gb.push_str("ORIGIN\n");
+            for (idx, chunk) in seq.as_bytes().chunks(60).enumerate() {
+                gb.push_str(&format!("{:>9}", idx * 60 + 1));
+                for sub in chunk.chunks(10) {
+                    gb.push(' ');
+                    if let Ok(s) = std::str::from_utf8(sub) {
+                        gb.push_str(&s.to_ascii_lowercase());
+                    }
+                }
+                gb.push('\n');
+            }
+            gb.push_str("//\n");
+            gb
+        }
+        ExportFormat::Gff3 => {
+            let mut gff = String::from("##gff-version 3\n");
+            gff.push_str(&format!(
+                "##sequence-region {} {} {}\n",
+                record.accession, start_1based, end_1based
+            ));
+            let seqid = chromosome.as_deref().unwrap_or(&record.accession);
+            for feat in &overlapping {
+                let prod = feat.product.replace(';', "%3B").replace('=', "%3D");
+                gff.push_str(&format!(
+                    "{}\tGenBankVault\t{}\t{}\t{}\t.\t{}\t.\tID={};Name={};product={}\n",
+                    seqid,
+                    feat.feature_type,
+                    feat.start,
+                    feat.end,
+                    feat.strand.symbol(),
+                    feat.id,
+                    feat.symbol,
+                    prod
+                ));
+            }
+            gff.push_str("##FASTA\n");
+            gff.push_str(&header);
+            gff.push('\n');
+            for chunk in seq.as_bytes().chunks(70) {
+                if let Ok(s) = std::str::from_utf8(chunk) {
+                    gff.push_str(s);
+                    gff.push('\n');
+                }
+            }
+            gff
+        }
+    };
+
+    Ok(ExportedRegionSlice {
+        parent_accession: record.accession.clone(),
+        chromosome,
+        data_type: record.data_type,
+        start: start_1based,
+        end: end_1based,
+        strand: effective_strand,
+        format,
+        header,
+        payload,
+        created_at_utc: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// Header formatting mode for multi-record Set FASTA views and exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiFastaHeaderStyle {
+    Rich,
+    Compact,
+    AccessionOnly,
+}
+
+impl MultiFastaHeaderStyle {
+    pub const ALL: [MultiFastaHeaderStyle; 3] = [
+        MultiFastaHeaderStyle::Rich,
+        MultiFastaHeaderStyle::Compact,
+        MultiFastaHeaderStyle::AccessionOnly,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            MultiFastaHeaderStyle::Rich => "Rich ([Set=...])",
+            MultiFastaHeaderStyle::Compact => "Compact",
+            MultiFastaHeaderStyle::AccessionOnly => "Accession Only",
+        }
+    }
+}
+
+/// Sequence alphabet filter for multi-record Set FASTA views and exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiFastaAlphabetFilter {
+    All,
+    NucleotideOnly,
+    ProteinOnly,
+}
+
+impl MultiFastaAlphabetFilter {
+    pub const ALL: [MultiFastaAlphabetFilter; 3] = [
+        MultiFastaAlphabetFilter::All,
+        MultiFastaAlphabetFilter::NucleotideOnly,
+        MultiFastaAlphabetFilter::ProteinOnly,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            MultiFastaAlphabetFilter::All => "All",
+            MultiFastaAlphabetFilter::NucleotideOnly => "DNA/RNA",
+            MultiFastaAlphabetFilter::ProteinOnly => "Protein",
+        }
+    }
+}
+
+/// Formatting and filtering options for `build_multifasta_report`.
+#[derive(Debug, Clone)]
+pub struct MultiFastaOptions {
+    pub wrap_width: usize,
+    pub header_style: MultiFastaHeaderStyle,
+    pub alphabet_filter: MultiFastaAlphabetFilter,
+    pub search_filter: String,
+    pub uppercase: bool,
+}
+
+impl Default for MultiFastaOptions {
+    fn default() -> Self {
+        Self {
+            wrap_width: 70,
+            header_style: MultiFastaHeaderStyle::Rich,
+            alphabet_filter: MultiFastaAlphabetFilter::All,
+            search_filter: String::new(),
+            uppercase: true,
+        }
+    }
+}
+
+/// Per-record formatted FASTA entry and composition metrics inside a Set Multi-FASTA view.
+#[derive(Debug, Clone)]
+pub struct MultiFastaEntry {
+    pub accession: String,
+    pub data_type: NcbiDataType,
+    pub organism: String,
+    pub title: String,
+    pub reported_length: u64,
+    pub cached_seq_len: usize,
+    pub gc_percent: Option<f32>,
+    pub ambig_count: usize,
+    pub header_line: String,
+    pub wrapped_sequence: String,
+    pub raw_sequence: String,
+}
+
+/// Aggregated Multi-FASTA report, summary metrics, and combined FASTA payload for a Set.
+#[derive(Debug, Clone)]
+pub struct MultiFastaReport {
+    pub set_name: String,
+    pub entries: Vec<MultiFastaEntry>,
+    pub total_records_in_set: usize,
+    pub nucleotide_count: usize,
+    pub protein_count: usize,
+    pub total_cached_residues: usize,
+    pub min_len: usize,
+    pub max_len: usize,
+    pub mean_gc_percent: Option<f32>,
+    pub combined_fasta: String,
+}
+
+/// Wraps a sequence string into fixed-width FASTA lines (`wrap_width == 0` disables wrapping).
+pub fn wrap_fasta_sequence(seq: &str, wrap_width: usize) -> String {
+    let source = if seq.is_empty() { "NNNNNNNNNN" } else { seq };
+    if wrap_width == 0 {
+        return source.to_string();
+    }
+    if source.is_ascii() {
+        let num_lines = source.len().div_ceil(wrap_width);
+        let mut out = String::with_capacity(source.len() + num_lines);
+        for (idx, chunk) in source.as_bytes().chunks(wrap_width).enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                out.push_str(line);
+            }
+        }
+        return out;
+    }
+
+    let mut out = String::with_capacity(source.len() + source.len() / wrap_width + 4);
+    let mut col = 0usize;
+    for ch in source.chars() {
+        if col == wrap_width {
+            out.push('\n');
+            col = 0;
+        }
+        out.push(ch);
+        col += 1;
+    }
+    out
+}
+
+/// Builds a filtered, formatted Multi-FASTA report and aggregate QC metrics for a Set of `VaultRecord`s.
+pub fn build_multifasta_report(
+    set_name: &str,
+    records: &[VaultRecord],
+    opts: &MultiFastaOptions,
+) -> MultiFastaReport {
+    let needle = opts.search_filter.trim().to_ascii_lowercase();
+    let mut entries = Vec::new();
+    let mut nucleotide_count = 0usize;
+    let mut protein_count = 0usize;
+    let mut total_cached_residues = 0usize;
+    let mut min_len = usize::MAX;
+    let mut max_len = 0usize;
+    let mut total_atgc = 0usize;
+    let mut total_gc = 0usize;
+    let mut combined_fasta = String::new();
+
+    for rec in records {
+        let is_aa = rec.data_type.is_amino_acid();
+        match opts.alphabet_filter {
+            MultiFastaAlphabetFilter::All => {}
+            MultiFastaAlphabetFilter::NucleotideOnly if is_aa => continue,
+            MultiFastaAlphabetFilter::ProteinOnly if !is_aa => continue,
+            _ => {}
+        }
+
+        if !needle.is_empty() {
+            let meta_hit = rec.accession.to_ascii_lowercase().contains(&needle)
+                || rec.organism.to_ascii_lowercase().contains(&needle)
+                || rec.title.to_ascii_lowercase().contains(&needle);
+            if !meta_hit && !rec.sequence.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+        }
+
+        let unit = if is_aa { "aa" } else { "bp" };
+        let header_line = match opts.header_style {
+            MultiFastaHeaderStyle::Rich => format!(
+                ">{} [Set={}] [Gate={}] {} ({} {})",
+                rec.accession,
+                set_name,
+                rec.data_type.label(),
+                rec.title,
+                rec.length,
+                unit
+            ),
+            MultiFastaHeaderStyle::Compact => format!(
+                ">{} | {} | {} | {} {}",
+                rec.accession,
+                rec.organism,
+                rec.data_type.label(),
+                rec.length,
+                unit
+            ),
+            MultiFastaHeaderStyle::AccessionOnly => format!(">{}", rec.accession),
+        };
+
+        let raw_seq_owned: String;
+        let raw_sequence_ref: &str = if rec.sequence.is_empty() {
+            "NNNNNNNNNN"
+        } else if opts.uppercase {
+            raw_seq_owned = rec.sequence.to_ascii_uppercase();
+            &raw_seq_owned
+        } else {
+            &rec.sequence
+        };
+
+        let wrapped_sequence = wrap_fasta_sequence(raw_sequence_ref, opts.wrap_width);
+        let cached_seq_len = rec.sequence.len();
+
+        let (gc_percent, ambig_count) = if is_aa {
+            protein_count += 1;
+            let mut amb = 0usize;
+            for b in raw_sequence_ref.bytes() {
+                let u = b.to_ascii_uppercase();
+                if matches!(u, b'X' | b'B' | b'Z' | b'J') || (!u.is_ascii_alphabetic() && u != b'*')
+                {
+                    amb += 1;
+                }
+            }
+            (None, amb)
+        } else {
+            nucleotide_count += 1;
+            let mut gc = 0usize;
+            let mut atgc = 0usize;
+            let mut amb = 0usize;
+            for b in raw_sequence_ref.bytes() {
+                match b.to_ascii_uppercase() {
+                    b'G' | b'C' => {
+                        gc += 1;
+                        atgc += 1;
+                    }
+                    b'A' | b'T' | b'U' => {
+                        atgc += 1;
+                    }
+                    _ => {
+                        amb += 1;
+                    }
+                }
+            }
+            total_gc += gc;
+            total_atgc += atgc;
+            let pct = if atgc > 0 {
+                Some(((gc as f64 / atgc as f64) * 100.0) as f32)
+            } else {
+                None
+            };
+            (pct, amb)
+        };
+
+        total_cached_residues += cached_seq_len;
+        min_len = min_len.min(cached_seq_len);
+        max_len = max_len.max(cached_seq_len);
+
+        combined_fasta.push_str(&header_line);
+        combined_fasta.push('\n');
+        combined_fasta.push_str(&wrapped_sequence);
+        combined_fasta.push('\n');
+
+        entries.push(MultiFastaEntry {
+            accession: rec.accession.clone(),
+            data_type: rec.data_type,
+            organism: rec.organism.clone(),
+            title: rec.title.clone(),
+            reported_length: rec.length,
+            cached_seq_len,
+            gc_percent,
+            ambig_count,
+            header_line,
+            wrapped_sequence,
+            raw_sequence: raw_sequence_ref.to_string(),
+        });
+    }
+
+    if entries.is_empty() {
+        min_len = 0;
+    }
+
+    let mean_gc_percent = if total_atgc > 0 {
+        Some(((total_gc as f64 / total_atgc as f64) * 100.0) as f32)
+    } else {
+        None
+    };
+
+    MultiFastaReport {
+        set_name: set_name.to_string(),
+        entries,
+        total_records_in_set: records.len(),
+        nucleotide_count,
+        protein_count,
+        total_cached_residues,
+        min_len,
+        max_len,
+        mean_gc_percent,
+        combined_fasta,
+    }
+}

@@ -1,0 +1,48 @@
+cff-version: 1.2.0
+message: "If you use this software or its validation telemetry, please cite both the software repository and the CRV Science Public Apps Network."
+type: software
+title: "GenBankVault: Safe-Rust NCBI 5-Gate Downloader, Batch Accession-List Organizer & Genome Viewer"
+version: "1.1.0"
+date-released: "2026-11-22"
+doi: "10.5281/zenodo.24451850"
+url: "https://crvscience.com/apps"
+repository-code: "https://github.com/bpwhite/crvscience-genbank-vault"
+license: "GPL-3.0-or-later"
+authors:
+  - family-names: "White"
+    given-names: "Bryan P."
+    affiliation: "CRV Science Labs"
+    orcid: "https://orcid.org/0000-0003-4191-3511"
+keywords:
+  - "bioinformatics"
+  - "NCBI"
+  - "GenBank"
+  - "Multi-FASTA"
+  - "SQLite WAL"
+  - "Rust"
+preferred-citation:
+  type: article
+  title: "GenBankVault: Safe-Rust NCBI Five-Gate Genomic Downloader, Multi-FASTA Set Organizer, and Offline SQLite Synchronization Workstation"
+  authors:
+    - family-names: "White"
+      given-names: "Bryan P."
+      affiliation: "CRV Science Labs"
+      orcid: "https://orcid.org/0000-0003-4191-3511"
+  year: 2026
+  journal: "CRV Science Apps Preprints"
+  doi: "10.5281/zenodo.24451850"
+  url: "https://crvscience.com/apps/preprints/genbank-vault-ncbi-5gate-multifasta"
+  notes: "Preprint ID: APP-PREPRINT-24"
+references:
+  - type: article
+    title: "The CRV Science App Network: Twenty-Three Open-Source Rust Programs for Science, Data, and Simulation"
+    authors:
+      - family-names: "White"
+        given-names: "Bryan P."
+        affiliation: "CRV Science Labs"
+        orcid: "https://orcid.org/0000-0003-4191-3511"
+    year: 2026
+    journal: "CRV Science Apps Preprints"
+    doi: "10.5281/zenodo.24222398"
+    url: "https://crvscience.com/apps/preprints/crv-science-public-apps-network"
+    notes: "Preprint ID: APP-PREPRINT-01 (CRV Science Open-Source Apps Network Overview)"

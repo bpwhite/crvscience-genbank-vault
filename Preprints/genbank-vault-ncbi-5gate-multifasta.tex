@@ -1,0 +1,86 @@
+\documentclass[10pt,letterpaper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.65in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\title{\textbf{GenBankVault: Safe-Rust NCBI Five-Gate Genomic Downloader, Multi-FASTA Set Organizer, and Offline SQLite Synchronization Workstation}}
+\author{Bryan P. White (ORCID: \href{https://orcid.org/0000-0003-4191-3511}{0000-0003-4191-3511}) \\ CRV Science Labs \\ \small CRV Science Apps Hub: \url{https://crvscience.com/apps} \\ \small DOI: \href{https://doi.org/10.5281/zenodo.24451850}{10.5281/zenodo.24451850}}
+\date{November 2026 \\ \small Preprint ID: APP-PREPRINT-24 (v1.1.0 Software Preprint) \\ \small Categories: q-bio.GN \textbullet{} cs.DB \textbullet{} cs.GR}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+GenBankVault (v1.1.0) is a standalone Rust biological sequence retrieval, offline curation, and interactive visualization workstation licensed under GPL-3.0-or-later and enforcing strict zero-unsafe memory discipline across its core library and integration tests. Because unrestricted Entrez queries frequently conflate short amplicons, transcript isoforms, circular organelle genomes, single chromosomes, and full diploid assemblies, GenBankVault enforces an explicit Five-Gate modality taxonomy spanning Nucleotide transcripts and barcodes, Protein domain and hydropathy sequences, Circular Genomes, Linear Chromosomes with cross-species primate ortholog synteny, and whole-genome Linear Karyotype assemblies. Batch workflows support multi-format accession list ingestion (FASTA headers, CSV, TSV, and plain text) with strict identifier stem validation and deduplication into persistent SQLite WAL named Sets alongside a dedicated interactive Set Multi-FASTA View offering colorized IUPAC DNA and physicochemical amino-acid cards, Rich, Compact, and Accession-Only header formatting, customizable line wrapping (60, 70, 80, or unwrapped), alphabet filtering, live motif filtering, and sequence composition metrics. Across 7/7 passing integration tests and verified CLI and offscreen WGPU desktop captures, querying the seeded Homo sapiens COX1 multi-modal Set produces 19,404 B of combined 70-column Multi-FASTA spanning 18,624 residues across Nucleotide, Protein, and Circular Genome modalities, exact 60-column nucleotide exports, unwrapped 513-residue protein exports, 40 bp origin-wrapping circular slice extraction (rCRS mitogenome positions 16550 to 20), reverse-complement slicing, and 10-record lossless portable JSON bundle round-trips.
+\end{abstract}
+
+\section{Five-Gate Modality Routing and Strict Accession Hygiene}
+Broad Entrez queries frequently conflate short sequence barcodes, spliced mRNAs, amino-acid translations, circular organelle replicons, individual chromosomes, and full diploid assemblies. GenBankVault v1.1.0 enforces an explicit Five-Gate taxonomy (Nucleotide, Protein, Circular Genome, Linear Chromosome, and Linear Genome) across 11 modular Rust files under zero-unsafe library core discipline (\#![forbid(unsafe\_code)]) and GPL-3.0-or-later licensing. The strict list parser handles FASTA headers, CSV, TSV, and plain text while isolating identifier tokens and requiring a minimum four-digit base stem so gene names inside descriptions are never mistaken for NCBI accessions.
+
+\section{Offline SQLite WAL Sets, Multi-FASTA Workspace, and Circular Origin Wrapping}
+Downloaded and imported sequences persist cleanly in an offline-first SQLite WAL database under user-local application data directories (or --vault-db) alongside named vault\_sets memberships and portable JSON sync bundles. The interactive Set Multi-FASTA View renders syntax-colored IUPAC nucleotide and physicochemical amino-acid cards, Rich/Compact/Accession-Only headers, 60/70/80/unwrapped formatting, alphabet and motif filters, and aggregate GC/length telemetry. Region export supports circular origin wrapping (e.g., NC\_012920.1:16550-20 yielding 40 bp) and reverse-complement slicing.
+
+\section{Empirical Verification Summary}
+All 7 integration tests in tests/integration\_tests.rs pass with 0 compiler warnings. Compiled release binary verification (23\_GenBank-Vault.exe, 14,454,272 B) confirms offline 5-gate COX1 search routing, 5/5 sample\_cox1\_accessions.txt import, 19,404 B default 70-column Multi-FASTA Set export (18,624 residues across 3 records), 60-column nucleotide filtering, unwrapped 513-residue protein export, 40 bp circular wrap extraction, and lossless 10-record bundle round-trips alongside three 1600 x 1000 headless WGPU UI captures.
+
+\begin{thebibliography}{28}
+\bibitem{ref1} Sayers, E. W., et al. (2023). Database resources of the National Center for Biotechnology Information. Nucleic Acids Research. \url{https://doi.org/10.1093/nar/gkad1044}
+
+\bibitem{ref2} O'Leary, N. A., et al. (2015). Reference sequence (RefSeq) database at NCBI: current status, taxonomic expansion, and functional annotation. Nucleic Acids Research. \url{https://doi.org/10.1093/nar/gkv1189}
+
+\bibitem{ref3} Pearson, W. R., \& Lipman, D. J. (1988). Improved tools for biological sequence comparison. Proceedings of the National Academy of Sciences. \url{https://doi.org/10.1073/pnas.85.8.2444}
+
+\bibitem{ref4} Andrews, R. M., et al. (1999). Reanalysis and revision of the Cambridge reference sequence for human mitochondrial DNA. Nature Genetics. \url{https://doi.org/10.1038/13779}
+
+\bibitem{ref5} Grant, J. R., \& Stothard, P. (2008). The CGView Server: a comparative genomics tool for circular genomes. Nucleic Acids Research. \url{https://doi.org/10.1093/nar/gkn179}
+
+\bibitem{ref6} White, B. P. (2026). The CRV Science App Network: Twenty-Three Open-Source Rust Programs for Science, Data, and Simulation. CRV Science App Preprint APP-PREPRINT-01 [cs.SE, cs.CE, q-bio.QM], v1.3.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222398}
+
+\bibitem{ref7} White, B. P. (2026). AeroFlyway: Tracking Bird Migration with Weather Radar, Skyglow Maps, and Nighttime Flight Calls. CRV Science App Preprint APP-PREPRINT-13 [q-bio.PE, physics.ao-ph, cs.GR], v0.6.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222366}
+
+\bibitem{ref8} White, B. P. (2026). BeoFold: Simulating How Proteins Fold Using Distributed Computing and State Networks. CRV Science App Preprint APP-PREPRINT-02 [q-bio.BM, physics.chem-ph, cs.DC], v1.4.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222370}
+
+\bibitem{ref9} White, B. P. (2026). Calc-Lab: Interactive Calculus, Linear Algebra, and Differential Equation Solver Workbench. CRV Science App Preprint APP-PREPRINT-03 [math.NA, cs.MS, cs.CY], v0.5.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222372}
+
+\bibitem{ref10} White, B. P. (2026). Causal-Atlas: Tracing How Genes and Drugs Turn Biological Pathways On and Off. CRV Science App Preprint APP-PREPRINT-04 [q-bio.MN, q-bio.GN, stat.ML], v0.2.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222376}
+
+\bibitem{ref11} White, B. P. (2026). Cit-Atlas: Mapping Citation Networks and Research Impact Across Scientific Papers. CRV Science App Preprint APP-PREPRINT-05 [cs.DL, cs.SI, physics.soc-ph], v1.8.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222380}
+
+\bibitem{ref12} White, B. P. (2026). EpiLedger: Privacy-Safe Disease Tracking, Clinical Text Screening, and Outbreak Monitoring. CRV Science App Preprint APP-PREPRINT-06 [cs.CR, q-bio.PE, stat.AP], v2.0.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222382}
+
+\bibitem{ref13} White, B. P. (2026). ITME: Modeling Evolutionary Regimes, Contingency, and Substrate Complexity Across Molecular, Hominid, and AI Worlds. CRV Science App Preprint APP-PREPRINT-07 [q-bio.PE, nlin.AO, physics.bio-ph], v2.3.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222386}
+
+\bibitem{ref14} White, B. P. (2026). OSABT: A 20-Module Biology and Biostatistics Workbench for Molecular Labs, Genetics, Kinetics, and Ecology. CRV Science App Preprint APP-PREPRINT-08 [q-bio.QM, stat.AP, cs.SE], v2.0.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222388}
+
+\bibitem{ref15} White, B. P. (2026). SAR-Atlas: Drug Design, Body Distribution Modeling, and Candidate Screening in Rust. CRV Science App Preprint APP-PREPRINT-09 [physics.chem-ph, q-bio.BM, cs.LG], v3.8.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222390}
+
+\bibitem{ref16} White, B. P. (2026). TerraTwin: Fast Climate Projections for Global Warming, Sea-Level Rise, and Arctic Change. CRV Science App Preprint APP-PREPRINT-10 [physics.ao-ph, cs.CE, stat.AP], v2.5.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222392}
+
+\bibitem{ref17} White, B. P. (2026). Urban-Grid: Modeling City Traffic, Emergency Response Coverage, and Earthquake Evacuation. CRV Science App Preprint APP-PREPRINT-11 [physics.soc-ph, cs.MA, cs.CE], v5.2.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222394}
+
+\bibitem{ref18} White, B. P. (2026). WildFront BattleGrounds: Turn-Based Hex Strategy Game with Voxel Graphics and Procedural Map Generation. CRV Science App Preprint APP-PREPRINT-12 [cs.GT, cs.GR, math.CO], v3.4.1. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24222396}
+
+\bibitem{ref19} White, B. P. (2026). HelioProbe: Simulating Spacecraft Orbits, Deep-Space Telescopes, and Comet Tails in 3D. CRV Science App Preprint APP-PREPRINT-14 [astro-ph.EP, astro-ph.IM, cs.GR], v2.3.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24244083}
+
+\bibitem{ref20} White, B. P. (2026). PopBio-Studio: Interactive Population Biology, Adaptive Landscapes, and Genetic Skyline Simulator. CRV Science App Preprint APP-PREPRINT-15 [q-bio.PE, q-bio.QM, stat.AP], v1.2.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24244085}
+
+\bibitem{ref21} White, B. P. (2026). QuantaCrypt-Studio: Simulating Quantum Circuits, Quantum Key Distribution, and Post-Quantum Cryptography. CRV Science App Preprint APP-PREPRINT-16 [quant-ph, cs.CR, cs.MS], v2.2.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24244089}
+
+\bibitem{ref22} White, B. P. (2026). SonoWing: Analyzing Bat Echolocation and Bird Calls with Spectrograms and Harmonic Tracking. CRV Science App Preprint APP-PREPRINT-17 [q-bio.NC, q-bio.PE, cs.SD], v1.1.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24244091}
+
+\bibitem{ref23} White, B. P. (2026). SwarmForge: 3D Isometric Automated Factory and Swarm Robotics Simulation Game. CRV Science App Preprint APP-PREPRINT-18 [cs.MA, cs.RO, cs.GT], v1.3.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24244093}
+
+\bibitem{ref24} White, B. P. (2026). NeuroSpace Lab: 3D Neural Network Topology, Structural Plasticity, and Six-Layered Cerebral Cortex Simulation in Rust. CRV Science App Preprint APP-PREPRINT-19 [q-bio.NC, cs.NE, cs.GR], v1.6.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24263468}
+
+\bibitem{ref25} White, B. P. (2026). TrophicHearth: Nine-Biome 3D Living Trophic Diorama, Fire-Pit Hearth, and Bioacoustic Ecosystem Simulator in Rust. CRV Science App Preprint APP-PREPRINT-20 [q-bio.PE, cs.GR, cs.MA], v0.9.3. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24359107}
+
+\bibitem{ref26} White, B. P. (2026). ConnectomeAtlas: Standalone 3D Multi-Scale Brain Connectome, Persistent Homology, and Lesion Workstation in Rust. CRV Science App Preprint APP-PREPRINT-21 [q-bio.NC, cs.SI, cs.GR], v0.8.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24359109}
+
+\bibitem{ref27} White, B. P. (2026). PelagicGlobe: 3D Ocean Currents Globe, Conformal Spilhaus World Ocean Projection, and NOAA ENSO Workstation in Rust. CRV Science App Preprint APP-PREPRINT-22 [physics.ao-ph, cs.GR, cs.CE], v1.1.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24442089}
+
+\bibitem{ref28} White, B. P. (2026). CanopyForge: 3D Isometric Pacific Northwest Old-Growth Watershed Recovery and Ecological Stewardship Simulator in Rust. CRV Science App Preprint APP-PREPRINT-23 [q-bio.PE, cs.GR, cs.MA], v1.0.0. Hosted via CRV Science Apps Hub (https://crvscience.com/apps). \url{https://doi.org/10.5281/zenodo.24442091}
+\end{thebibliography}
+\end{document}

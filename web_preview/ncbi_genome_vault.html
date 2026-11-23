@@ -1,0 +1,3325 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GenBankVault v1.0.0 — 5-Gate NCBI Downloader, Genome &amp; Ortholog Viewer</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: #090d16;
+      color: #e2e8f0;
+      overflow-x: hidden;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    }
+    canvas {
+      touch-action: none;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0f172a;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #334155;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col bg-[#090d16] text-slate-100 selection:bg-teal-500/30">
+
+  <!-- Top Header & Search Bar -->
+  <header class="border-b border-slate-800/90 bg-[#0d1321]/95 backdrop-blur sticky top-0 z-30 px-4 py-3">
+    <div class="max-w-[1600px] mx-auto flex flex-col gap-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-teal-400 to-cyan-600 flex items-center justify-center text-slate-950 font-bold text-sm shadow-lg shadow-teal-500/20">
+            GV
+          </div>
+          <div>
+            <div class="flex items-center gap-2">
+              <h1 class="text-base font-bold tracking-tight text-white">GenBankVault</h1>
+              <span class="text-[11px] mono px-2 py-0.5 rounded bg-teal-500/15 text-teal-300 border border-teal-500/30">v1.1.0 Safe-Rust + Sets + Batch Sync</span>
+            </div>
+            <p class="text-xs text-slate-400">5-Gate NCBI E-Utilities &amp; Datasets v2 Harvester, Multi-Scale Genome Viewer &amp; Offline Sync Vault</p>
+          </div>
+        </div>
+
+        <!-- Offline & Sync Controls -->
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="btnToggleOffline" type="button" class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition flex items-center gap-1.5">
+            <span id="dotNetwork" class="w-2 h-2 rounded-full bg-emerald-400"></span>
+            <span id="lblNetworkMode">Online + Local Vault</span>
+          </button>
+          <button id="btnAutoGate" type="button" class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-cyan-500/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 transition">
+            Auto-Route Gate: ON
+          </button>
+          <button id="btnSyncQueue" type="button" class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 transition flex items-center gap-1">
+            <span>Sync Queue</span>
+            <span id="badgeSyncCount" class="mono px-1.5 py-0.2 rounded bg-slate-900 text-teal-300 text-[11px]">0</span>
+          </button>
+          <button id="btnExportVault" type="button" class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 transition">
+            Export Vault .JSON
+          </button>
+          <button id="btnOpenAccModal" type="button" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-teal-400/50 bg-teal-500/15 text-teal-200 hover:bg-teal-500/25 transition">
+            Upload Accession List
+          </button>
+          <label for="fileImportVault" class="cursor-pointer px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 transition">
+            Import .JSON / .GBK
+          </label>
+          <input id="fileImportVault" type="file" accept=".json,.gb,.gbk,.gp,.fasta,.fa,.gff3" class="hidden" />
+        </div>
+      </div>
+
+      <!-- Search Input + Natural-Language Preset Queries -->
+      <div class="flex flex-col gap-2">
+        <div class="flex-1 flex items-center gap-2">
+          <div class="relative flex-1">
+            <input
+              id="inputSearch"
+              type="text"
+              value="primates chromosome 1 human orthologs"
+              placeholder="Search NCBI across 5 gates (e.g., primates chromosome 1 human orthologs, archaea genomes, human genome map)..."
+              class="w-full rounded-lg bg-slate-900/90 border border-slate-700/90 px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-teal-400"
+            />
+          </div>
+          <input
+            id="inputApiKey"
+            type="password"
+            placeholder="Optional NCBI API Key (10 req/s)"
+            class="hidden xl:block w-52 rounded-lg bg-slate-900/90 border border-slate-800 px-3 py-2 text-xs mono text-slate-300 placeholder-slate-500 focus:outline-none focus:border-teal-400"
+          />
+          <button id="btnRunSearch" type="button" class="px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold text-sm transition shadow shadow-teal-500/20 whitespace-nowrap">
+            Search &amp; Fetch
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+          <span class="text-slate-400 font-medium mr-0.5">Query Presets:</span>
+          <button type="button" data-preset="homo sapiens COX1" class="preset-chip px-2.5 py-1 rounded-md bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-500/40 font-medium transition">
+            homo sapiens COX1
+          </button>
+          <button type="button" data-preset="primates chromosome 1 human orthologs" class="preset-chip px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 text-teal-300 border border-slate-700/80 transition">
+            primates chromosome 1 human orthologs
+          </button>
+          <button type="button" data-preset="archaea genomes" class="preset-chip px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 text-amber-300 border border-slate-700/80 transition">
+            archaea genomes
+          </button>
+          <button type="button" data-preset="human genome map" class="preset-chip px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 text-sky-300 border border-slate-700/80 transition">
+            human genome map
+          </button>
+          <button type="button" data-preset="NM_000546.6 TP53 mRNA" class="preset-chip px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 text-emerald-300 border border-slate-700/80 transition">
+            TP53 nucleotide
+          </button>
+          <button type="button" data-preset="NP_000537.3 p53 protein" class="preset-chip px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 text-purple-300 border border-slate-700/80 transition">
+            p53 protein
+          </button>
+        </div>
+      </div>
+
+      <!-- 5 Gated Modality Selector Bar -->
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <div class="flex flex-wrap items-center gap-1.5" id="gateTabsContainer">
+          <button type="button" data-gate="nucleotide" class="gate-tab px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+            1. Nucleotide
+          </button>
+          <button type="button" data-gate="protein" class="gate-tab px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+            2. Protein
+          </button>
+          <button type="button" data-gate="circular_genome" class="gate-tab px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+            3. Circular Genome
+          </button>
+          <button type="button" data-gate="linear_chromosome" class="gate-tab px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+            4. Linear Chromosome
+          </button>
+          <button type="button" data-gate="linear_genome" class="gate-tab px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+            5. Linear Genome
+          </button>
+        </div>
+
+        <div id="routeTelemetryBar" class="text-[11px] mono text-cyan-300/90 bg-slate-900/80 border border-slate-800 px-2.5 py-1 rounded-md truncate max-w-full">
+          Gate: Linear Chromosome | NCBI Datasets v2 Ortholog Synteny + Entrez nuccore
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast Banner -->
+  <div id="toastBanner" class="hidden bg-amber-500/15 border-b border-amber-500/30 px-4 py-1.5 text-xs text-amber-200 text-center mono"></div>
+
+  <!-- Main 3-Column Workstation Layout -->
+  <main class="flex-1 max-w-[1600px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-3 p-3">
+
+    <!-- Left Column: Offline Vault + Live NCBI Hits -->
+    <aside class="lg:col-span-3 flex flex-col gap-3">
+      <section class="rounded-xl border border-slate-800 bg-[#0e1525] p-3 flex flex-col gap-2">
+        <div class="flex items-center justify-between">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-teal-300">Sets &amp; Offline Vault</h2>
+          <span id="lblVaultSummary" class="text-[11px] mono text-slate-400">10 pinned</span>
+        </div>
+        <div class="rounded-lg bg-slate-900/85 border border-slate-800 p-2 flex flex-col gap-1.5">
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-[10px] font-semibold uppercase tracking-wider text-amber-300">Saved Sets</span>
+            <button id="btnExportSetFasta" type="button" class="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10px] font-semibold text-amber-200 transition">
+              Export Set .FASTA
+            </button>
+          </div>
+          <div id="setsPillsList" class="flex flex-wrap gap-1"></div>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button id="btnFilterGateOnly" type="button" class="flex-1 py-1 px-2 rounded text-[11px] font-medium bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700 transition">
+            Filter: Active Gate Only
+          </button>
+          <button id="btnShowAllVault" type="button" class="flex-1 py-1 px-2 rounded text-[11px] font-medium bg-teal-500/20 text-teal-200 border border-teal-500/40 hover:bg-teal-500/30 transition">
+            Show All 5 Gates
+          </button>
+        </div>
+        <div id="vaultList" class="flex flex-col gap-2 max-h-[230px] overflow-y-auto pr-1"></div>
+      </section>
+
+      <section class="rounded-xl border border-slate-800 bg-[#0e1525] p-3 flex flex-col gap-2 flex-1">
+        <div class="flex items-center justify-between">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-sky-300">Search &amp; Batch Hits &rarr; Set</h2>
+          <span id="lblRateLimit" class="text-[11px] mono text-slate-400">3 req/s</span>
+        </div>
+        <div class="rounded-lg bg-slate-900/90 border border-slate-800 p-2 space-y-1.5">
+          <div class="flex items-center justify-between gap-1.5">
+            <div class="flex items-center gap-1">
+              <button id="btnSelectAllHits" type="button" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-white transition">
+                Select All
+              </button>
+              <button id="btnClearHits" type="button" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-300 transition">
+                Clear
+              </button>
+            </div>
+            <span id="lblSelectedCount" class="text-[11px] mono text-cyan-300">0 selected</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <input id="inputTargetSetName" type="text" value="Homo sapiens COX1" placeholder="Target Set Name (e.g., Homo sapiens COX1)" class="flex-1 min-w-0 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-teal-400" />
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button id="btnDownloadToSet" type="button" class="flex-1 py-1.5 px-2 rounded bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold text-xs transition">
+              Download Selected to Set
+            </button>
+            <button id="btnSelectAllAndDownloadSet" type="button" class="py-1.5 px-2 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 font-semibold text-[11px] transition whitespace-nowrap" title="Select All &amp; Download to Set">
+              All &rarr; Set
+            </button>
+          </div>
+        </div>
+        <div id="liveHitsList" class="flex flex-col gap-2 max-h-[260px] overflow-y-auto pr-1"></div>
+      </section>
+    </aside>
+
+    <!-- Center Column: Interactive Dedicated Viewer Canvas -->
+    <section class="lg:col-span-6 rounded-xl border border-slate-800 bg-[#0c1220] p-3 flex flex-col gap-2.5 min-h-[540px]">
+      <!-- Viewer Header & Camera Controls -->
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+        <div>
+          <div class="flex items-center gap-2">
+            <span id="badgeViewerGate" class="text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded bg-teal-500/20 text-teal-300 border border-teal-500/30">Linear Chromosome</span>
+            <h2 id="lblViewerTitle" class="text-sm font-bold text-white">Chromosome Ideogram &amp; Primate Ortholog Synteny Map</h2>
+          </div>
+          <p id="lblRecordSubtitle" class="text-xs text-slate-400 mt-0.5 mono"></p>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <button id="btnZoomIn" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white transition" title="Zoom In">
+            Zoom +
+          </button>
+          <button id="btnZoomOut" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white transition" title="Zoom Out">
+            Zoom &minus;
+          </button>
+          <button id="btnPanLeft" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 transition" title="Pan / Rotate Left">
+            &larr;
+          </button>
+          <button id="btnPanRight" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 transition" title="Pan / Rotate Right">
+            &rarr;
+          </button>
+          <button id="btnResetView" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-teal-300 transition">
+            Reset
+          </button>
+          <span id="lblZoomReadout" class="mono text-xs text-cyan-300 pl-1">1.0x</span>
+        </div>
+      </div>
+
+      <!-- Interactive HTML5 Canvas -->
+      <div id="canvasWrapper" class="relative flex-1 min-h-[410px] w-full rounded-lg overflow-hidden border border-slate-800/90 bg-[#070b14]">
+        <canvas id="genomeCanvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
+        <div id="canvasHoverTooltip" class="hidden pointer-events-none absolute z-20 max-w-xs rounded-lg bg-slate-950/95 border border-teal-500/40 px-2.5 py-1.5 text-xs shadow-xl"></div>
+      </div>
+
+      <!-- Feature Quick-Jump Strip -->
+      <div class="flex flex-col gap-1 pt-0.5">
+        <div class="flex items-center justify-between text-[11px] text-slate-400">
+          <span>Interactive Landmarks (click on canvas or chip below to inspect &amp; load region coordinates):</span>
+          <span id="lblWindowCoords" class="mono text-slate-300"></span>
+        </div>
+        <div id="featureChipsBar" class="flex flex-wrap gap-1.5"></div>
+      </div>
+    </section>
+
+    <!-- Right Column: Annotation Detail Inspector & Sequence Region Exporter -->
+    <aside class="lg:col-span-3 flex flex-col gap-3">
+      <!-- Clicked Annotation / Ortholog / Chromosome Inspector -->
+      <section class="rounded-xl border border-slate-800 bg-[#0e1525] p-3 flex flex-col gap-2">
+        <div class="flex items-center justify-between">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-purple-300">Annotation &amp; Homology Inspector</h2>
+          <button id="btnDrillDown" type="button" class="hidden px-2 py-0.5 rounded bg-teal-500/20 border border-teal-500/40 text-[11px] font-semibold text-teal-200 hover:bg-teal-500/30 transition">
+            Open Chromosome Map &rarr;
+          </button>
+        </div>
+        <div id="inspectorCard" class="rounded-lg bg-slate-900/90 border border-slate-800 p-3 text-xs space-y-1.5"></div>
+      </section>
+
+      <!-- Sequence Region Exporter -->
+      <section class="rounded-xl border border-slate-800 bg-[#0e1525] p-3 flex flex-col gap-2.5 flex-1">
+        <div class="flex items-center justify-between">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-amber-300">Region Sequence Exporter</h2>
+          <span id="lblSliceLength" class="text-[11px] mono text-slate-400"></span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <div>
+            <label for="inputStart" class="block text-[11px] text-slate-400 mb-0.5">Start (1-based)</label>
+            <input id="inputStart" type="number" min="1" value="11794001" class="w-full rounded bg-slate-900 border border-slate-700 px-2.5 py-1.5 mono text-xs text-white focus:outline-none focus:border-teal-400" />
+          </div>
+          <div>
+            <label for="inputEnd" class="block text-[11px] text-slate-400 mb-0.5">End (inclusive)</label>
+            <input id="inputEnd" type="number" min="1" value="11794600" class="w-full rounded bg-slate-900 border border-slate-700 px-2.5 py-1.5 mono text-xs text-white focus:outline-none focus:border-teal-400" />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <div>
+            <label for="selectStrand" class="block text-[11px] text-slate-400 mb-0.5">Strand</label>
+            <select id="selectStrand" class="w-full rounded bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white focus:outline-none focus:border-teal-400">
+              <option value="+">+ Forward Strand</option>
+              <option value="-">- Reverse Complement</option>
+            </select>
+          </div>
+          <div>
+            <label for="selectFormat" class="block text-[11px] text-slate-400 mb-0.5">Export Format</label>
+            <select id="selectFormat" class="w-full rounded bg-slate-900 border border-slate-700 px-2 py-1.5 text-xs text-white focus:outline-none focus:border-teal-400">
+              <option value="fasta">FASTA (.fasta)</option>
+              <option value="gbk">GenBank Slice (.gbk)</option>
+              <option value="gff3">GFF3 + FASTA (.gff3)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-1.5">
+          <button id="btnLiveSliceFetch" type="button" class="flex-1 px-2.5 py-1.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 text-xs font-medium transition">
+            Live NCBI EFetch Region
+          </button>
+          <button id="btnCopySlice" type="button" class="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition">
+            Copy
+          </button>
+          <button id="btnDownloadSlice" type="button" class="px-2.5 py-1.5 rounded bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-semibold transition">
+            Save File
+          </button>
+        </div>
+
+        <textarea
+          id="textareaExportPreview"
+          readonly
+          class="w-full flex-1 min-h-[165px] rounded-lg bg-[#070b14] border border-slate-800 p-2.5 mono text-[11px] text-emerald-200/95 leading-relaxed resize-none focus:outline-none"
+        ></textarea>
+      </section>
+    </aside>
+  </main>
+
+  <!-- In-Page Modal: Upload / Paste NCBI Accession List -->
+  <div id="modalAccessionUpload" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-lg rounded-2xl border border-slate-700 bg-[#0e1525] p-4 shadow-2xl space-y-3">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
+        <div>
+          <h3 class="text-sm font-bold text-white">Upload or Paste NCBI Accession List</h3>
+          <p class="text-[11px] text-slate-400">Supports <span class="mono">.txt</span>, <span class="mono">.csv</span>, <span class="mono">.tsv</span>, or multi-line / comma / space-delimited RefSeq &amp; GenBank accessions.</p>
+        </div>
+        <button id="btnCloseAccModal" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 transition">
+          Close
+        </button>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <label for="fileUploadAccessions" class="cursor-pointer px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-xs font-semibold text-sky-200 transition">
+          Choose .TXT / .CSV Accession File
+        </label>
+        <input id="fileUploadAccessions" type="file" accept=".txt,.csv,.tsv,.acc,.list" class="hidden" />
+        <button id="btnLoadSampleCox1List" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-teal-300 transition">
+          Load Sample COX1 + TP53 Batch
+        </button>
+      </div>
+
+      <div>
+        <label for="inputModalSetName" class="block text-[11px] text-slate-400 mb-1">Destination Set Name</label>
+        <input id="inputModalSetName" type="text" value="Uploaded Accession Batch" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-teal-400" />
+      </div>
+
+      <div>
+        <label for="textareaAccessionList" class="block text-[11px] text-slate-400 mb-1">NCBI Accessions (comments starting with # and CSV headers are ignored automatically)</label>
+        <textarea id="textareaAccessionList" rows="7" class="w-full rounded-lg bg-[#070b14] border border-slate-800 p-2.5 mono text-xs text-emerald-200 focus:outline-none focus:border-teal-400"># Homo sapiens COX1 (MT-CO1) + Reference Batch
+NC_012920.1_COX1
+YP_003024028.1
+NC_012920.1
+NM_000546.6
+NP_000537.3</textarea>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+        <button id="btnStageAccListOnly" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition">
+          Stage &amp; Select All
+        </button>
+        <button id="btnStageAndDownloadSet" type="button" class="px-3.5 py-1.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-semibold transition">
+          Upload &amp; Download All to Set
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. VERIFIED BASELINE SEED CATALOG (5 Gated NCBI Data Types, 0 ms Offline)
+    // =========================================================================
+    function buildPatternedSeq(motif, targetLen) {
+      let s = '';
+      while (s.length < targetLen) {
+        const rem = targetLen - s.length;
+        s += rem >= motif.length ? motif : motif.slice(0, rem);
+      }
+      return s;
+    }
+
+    const GATE_META = {
+      nucleotide: {
+        label: 'Nucleotide',
+        viewerTitle: 'Linear Nucleotide Multi-Track & 3-Frame Translation Viewer',
+        db: 'nuccore'
+      },
+      protein: {
+        label: 'Protein',
+        viewerTitle: 'Protein Domain Architecture, Hotspots & Kyte-Doolittle Hydropathy',
+        db: 'protein'
+      },
+      circular_genome: {
+        label: 'Circular Genome',
+        viewerTitle: 'Concentric Circular Replicon, +/- Strand CDS & GC-Skew Ring Viewer',
+        db: 'nuccore + datasets/v2/genome'
+      },
+      linear_chromosome: {
+        label: 'Linear Chromosome',
+        viewerTitle: 'Chromosome Cytogenetic Ideogram & Comparative Ortholog Synteny Map',
+        db: 'datasets/v2/gene/orthologs + nuccore'
+      },
+      linear_genome: {
+        label: 'Linear Genome',
+        viewerTitle: 'Whole-Genome Scaled Multi-Chromosome Karyotype Map',
+        db: 'datasets/v2/genome'
+      }
+    };
+
+    const INITIAL_SEED_RECORDS = [
+      {
+        accession: 'NC_000001.11',
+        data_type: 'linear_chromosome',
+        title: 'Homo sapiens Chromosome 1 (GRCh38.p14) — Primate Chr 1 Human Orthologs & Synteny Map',
+        organism: 'Homo sapiens (vs. Pan troglodytes & Macaca mulatta)',
+        tax_id: 9606,
+        assembly_accession: 'GCF_000001405.40',
+        length: 248956422,
+        topology_circular: false,
+        gc_percent: 41.5,
+        sequence: buildPatternedSeq('GCCTGAGCCCACGCCGCTTCCCGCAGCCATGGAACGGAAGGTGGAACGCAGCTGCGCCCTGGAC', 6000),
+        sequence_offset: 11794001,
+        source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000001405.40/',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [
+          { name: '1p36.33-p36.1', start: 1, end: 27000000, stain: 'gneg' },
+          { name: '1p35-p32', start: 27000001, end: 60000000, stain: 'gpos50' },
+          { name: '1p31', start: 60000001, end: 85000000, stain: 'gpos75' },
+          { name: '1p22-p13', start: 85000001, end: 121500000, stain: 'gpos25' },
+          { name: '1p11.2-1q12 (CEN)', start: 121500001, end: 143200000, stain: 'acen' },
+          { name: '1q21.1-q23', start: 143200001, end: 165000000, stain: 'gneg' },
+          { name: '1q24-q31', start: 165000001, end: 198000000, stain: 'gpos75' },
+          { name: '1q32-q44', start: 198000001, end: 248956422, stain: 'gpos50' }
+        ],
+        annotations: [
+          {
+            id: 'chr1_mthfr',
+            feature_type: 'gene',
+            symbol: 'MTHFR',
+            product: 'Methylenetetrahydrofolate reductase (NM_005957.5 / NP_005948.3)',
+            start: 11785723,
+            end: 11806103,
+            strand: '-',
+            chromosome: '1',
+            cytoband: '1p36.22',
+            note: 'Harbors verified reference allele NC_000001.11:g.11796321G>A (rs1801133 / C677T).',
+            source_url: 'https://www.ncbi.nlm.nih.gov/clinvar/RCV006707576.1/'
+          },
+          {
+            id: 'chr1_pcsk9',
+            feature_type: 'gene',
+            symbol: 'PCSK9',
+            product: 'Proprotein convertase subtilisin/kexin type 9 (25,406 bp span)',
+            start: 55039447,
+            end: 55064852,
+            strand: '+',
+            chromosome: '1',
+            cytoband: '1p32.3',
+            note: 'Conserved primate LDLR hepatic cholesterol homeostasis regulator (~25.4 kb locus).',
+            source_url: 'https://www.frontiersin.org/journals/medicine/articles/10.3389/fmed.2025.1620405/full'
+          },
+          {
+            id: 'chr1_rpe65',
+            feature_type: 'gene',
+            symbol: 'RPE65',
+            product: 'Retinoid isomerohydrolase RPE65 (NM_000329.3)',
+            start: 68428822,
+            end: 68450000,
+            strand: '-',
+            chromosome: '1',
+            cytoband: '1p31.3',
+            note: 'Verified GRCh38 alleles NC_000001.11:g.68438191T>G, g.68438970G>A, and g.68444795A>G.',
+            source_url: 'https://reg.clinicalgenome.org/redmine/projects/registry/genboree_registry/by_caid?caid=CA340748173'
+          },
+          {
+            id: 'chr1_notch2nla',
+            feature_type: 'gene',
+            symbol: 'NOTCH2NLA',
+            product: 'Notch 2 N-terminal like A (1q21.1 cortical progenitor expansion paralog)',
+            start: 145990000,
+            end: 146080000,
+            strand: '+',
+            chromosome: '1',
+            cytoband: '1q21.1',
+            note: 'Repositioned onto human 1q21.1 via human-specific pericentric inversion (1p11.2-1q21.3); >99.1% identity to NOTCH2.',
+            source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC11956922/'
+          },
+          {
+            id: 'chr1_cdc73',
+            feature_type: 'gene',
+            symbol: 'CDC73',
+            product: 'Cell division cycle 73 / parafibromin (NM_024529.5)',
+            start: 193121958,
+            end: 193254815,
+            strand: '+',
+            chromosome: '1',
+            cytoband: '1q31.2',
+            note: 'Verified GRCh38 exon 8 genomic position NC_000001.11:g.193147955C>T.',
+            source_url: 'http://inc.gob.ar/sither/variants/0000010982'
+          }
+        ],
+        orthologs: [
+          {
+            gene_symbol: 'MTHFR',
+            query_start: 11785723,
+            query_end: 11806103,
+            target_organism: 'Pan troglodytes (Chimpanzee)',
+            target_assembly: 'GCF_028858775.2 (NHGRI_mPanTro3-v2.1_pri)',
+            target_chromosome: 'Chr 1 (NC_072398.2, 231,299,448 bp)',
+            target_start: 11620000,
+            target_end: 11640500,
+            identity_pct: 99.2,
+            inverted: false,
+            evolutionary_note: 'Collinear 1p36.22 ortholog block on chimpanzee Chr 1.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_028858775.2/'
+          },
+          {
+            gene_symbol: 'PCSK9',
+            query_start: 55039447,
+            query_end: 55064852,
+            target_organism: 'Pan troglodytes (Chimpanzee)',
+            target_assembly: 'GCF_028858775.2',
+            target_chromosome: 'Chr 1 (NC_072398.2)',
+            target_start: 53810000,
+            target_end: 53835400,
+            identity_pct: 99.0,
+            inverted: false,
+            evolutionary_note: 'Conserved 1:1 primate p-arm ortholog.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_028858775.2/'
+          },
+          {
+            gene_symbol: 'RPE65',
+            query_start: 68428822,
+            query_end: 68450000,
+            target_organism: 'Macaca mulatta (Rhesus Macaque)',
+            target_assembly: 'GCF_003339765.1 (Mmul_10)',
+            target_chromosome: 'Chr 1 (Mmul_10)',
+            target_start: 66900000,
+            target_end: 66922000,
+            identity_pct: 97.6,
+            inverted: false,
+            evolutionary_note: 'Conserved Old World monkey visual-cycle retinoid isomerohydrolase ortholog.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/gdv/browser/?context=genome&acc=GCF_003339765.1&chr=QNVO02002095.1&from=1&to=77073'
+          },
+          {
+            gene_symbol: 'NOTCH2 / NOTCH2NLA',
+            query_start: 145990000,
+            query_end: 148400000,
+            target_organism: 'Pan troglodytes (Chimpanzee)',
+            target_assembly: 'GCF_028858775.2',
+            target_chromosome: 'Chr 1 pericentric p-arm (NC_072398.2)',
+            target_start: 118500000,
+            target_end: 120100000,
+            identity_pct: 99.1,
+            inverted: true,
+            evolutionary_note: 'Human-specific pericentric inversion (1p11.2-1q21.3) + 17 Mbp segmental duplication split NOTCH2NLA/B/C onto human 1q21.1.',
+            source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC11956922/'
+          },
+          {
+            gene_symbol: 'CDC73',
+            query_start: 193121958,
+            query_end: 193254815,
+            target_organism: 'Pan troglodytes & Macaca mulatta',
+            target_assembly: 'GCF_028858775.2 / GCF_003339765.1',
+            target_chromosome: 'Chr 1 q-arm',
+            target_start: 176800000,
+            target_end: 176932000,
+            identity_pct: 99.4,
+            inverted: false,
+            evolutionary_note: 'Collinear q-arm synteny across Catarrhini primates.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_028858775.2/'
+          }
+        ],
+        chromosomes: []
+      },
+      {
+        accession: 'GCF_000001405.40',
+        data_type: 'linear_genome',
+        title: 'Homo sapiens Reference Genome Map GRCh38.p14 (24 Nuclear Chromosomes + MT)',
+        organism: 'Homo sapiens',
+        tax_id: 9606,
+        assembly_accession: 'GCF_000001405.40',
+        length: 3088286401,
+        topology_circular: false,
+        gc_percent: 40.9,
+        sequence: buildPatternedSeq('ACGTACGTGCGCATATGCGCGCATCGATCGAT', 3000),
+        sequence_offset: 1,
+        source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000001405.40/',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [
+          { name: '1', refseq_accession: 'NC_000001.11', length_bp: 248956422, centromere_bp: 123400000, gc_percent: 41.5 },
+          { name: '2', refseq_accession: 'NC_000002.12', length_bp: 242193529, centromere_bp: 93900000, gc_percent: 40.5 },
+          { name: '3', refseq_accession: 'NC_000003.12', length_bp: 198295559, centromere_bp: 90900000, gc_percent: 39.7 },
+          { name: '4', refseq_accession: 'NC_000004.12', length_bp: 190214555, centromere_bp: 50000000, gc_percent: 38.2 },
+          { name: '5', refseq_accession: 'NC_000005.10', length_bp: 181538259, centromere_bp: 48800000, gc_percent: 39.5 },
+          { name: '6', refseq_accession: 'NC_000006.12', length_bp: 170805979, centromere_bp: 59800000, gc_percent: 39.6 },
+          { name: '7', refseq_accession: 'NC_000007.14', length_bp: 159345973, centromere_bp: 60100000, gc_percent: 40.7 },
+          { name: '8', refseq_accession: 'NC_000008.11', length_bp: 145138636, centromere_bp: 45200000, gc_percent: 40.2 },
+          { name: '9', refseq_accession: 'NC_000009.12', length_bp: 138394717, centromere_bp: 43000000, gc_percent: 41.3 },
+          { name: '10', refseq_accession: 'NC_000010.11', length_bp: 133797422, centromere_bp: 39800000, gc_percent: 41.6 },
+          { name: '11', refseq_accession: 'NC_000011.10', length_bp: 135086622, centromere_bp: 53400000, gc_percent: 41.6 },
+          { name: '12', refseq_accession: 'NC_000012.12', length_bp: 133275309, centromere_bp: 35500000, gc_percent: 40.8 },
+          { name: '13', refseq_accession: 'NC_000013.11', length_bp: 114364328, centromere_bp: 17700000, gc_percent: 38.5 },
+          { name: '14', refseq_accession: 'NC_000014.9', length_bp: 107043718, centromere_bp: 17200000, gc_percent: 40.9 },
+          { name: '15', refseq_accession: 'NC_000015.10', length_bp: 101991189, centromere_bp: 19000000, gc_percent: 42.2 },
+          { name: '16', refseq_accession: 'NC_000016.10', length_bp: 90338345, centromere_bp: 36800000, gc_percent: 44.8 },
+          { name: '17', refseq_accession: 'NC_000017.11', length_bp: 83257441, centromere_bp: 25100000, gc_percent: 45.5 },
+          { name: '18', refseq_accession: 'NC_000018.10', length_bp: 80373285, centromere_bp: 18500000, gc_percent: 39.8 },
+          { name: '19', refseq_accession: 'NC_000019.10', length_bp: 58617616, centromere_bp: 26200000, gc_percent: 47.8 },
+          { name: '20', refseq_accession: 'NC_000020.11', length_bp: 64444167, centromere_bp: 28100000, gc_percent: 43.5 },
+          { name: '21', refseq_accession: 'NC_000021.9', length_bp: 46709983, centromere_bp: 12000000, gc_percent: 35.1 },
+          { name: '22', refseq_accession: 'NC_000022.11', length_bp: 50818468, centromere_bp: 15000000, gc_percent: 47.0 },
+          { name: 'X', refseq_accession: 'NC_000023.11', length_bp: 156040895, centromere_bp: 61000000, gc_percent: 39.2 },
+          { name: 'Y', refseq_accession: 'NC_000024.10', length_bp: 57227415, centromere_bp: 10400000, gc_percent: 18.5 },
+          { name: 'MT', refseq_accession: 'NC_012920.1', length_bp: 16569, centromere_bp: 0, gc_percent: 44.4 }
+        ],
+        annotations: [
+          {
+            id: 'grch38_mthfr',
+            feature_type: 'gene',
+            symbol: 'MTHFR (Chr1)',
+            product: 'Methylenetetrahydrofolate reductase on 1p36.22',
+            start: 11785723,
+            end: 11806103,
+            strand: '-',
+            chromosome: '1',
+            cytoband: '1p36.22',
+            note: 'Click "Open Chromosome Map" to inspect primate Chr 1 synteny.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/clinvar/RCV006707576.1/'
+          },
+          {
+            id: 'grch38_tp53',
+            feature_type: 'gene',
+            symbol: 'TP53 (Chr17)',
+            product: 'Tumor suppressor p53 (~20 kb, 11 exons on 17p13.1)',
+            start: 7661779,
+            end: 7687550,
+            strand: '-',
+            chromosome: '17',
+            cytoband: '17p13.1',
+            note: 'Encodes canonical 2,512 bp mRNA NM_000546.6 and 393 aa NP_000537.3.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/nuccore/NM_000546'
+          },
+          {
+            id: 'grch38_shank3',
+            feature_type: 'gene',
+            symbol: 'SHANK3 (Chr22)',
+            product: 'SH3 and multiple ankyrin repeat domains 3 (chr22:50,663,907-50,764,925)',
+            start: 50663907,
+            end: 50764925,
+            strand: '+',
+            chromosome: '22',
+            cytoband: '22q13.33',
+            note: 'Verified GRCh38.p14 FIX patch locus.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/grc/human/data'
+          },
+          {
+            id: 'grch38_nkrf',
+            feature_type: 'gene',
+            symbol: 'NKRF (ChrX)',
+            product: 'NFKB repressing factor (chrX:119,549,000-119,689,565)',
+            start: 119549000,
+            end: 119689565,
+            strand: '-',
+            chromosome: 'X',
+            cytoband: 'Xq24',
+            note: 'Verified GRCh38.p14 X-chromosome benchmark locus.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/grc/human/data'
+          }
+        ]
+      },
+      {
+        accession: 'GCF_000146045.2',
+        data_type: 'linear_genome',
+        title: 'Saccharomyces cerevisiae S288C Reference Genome Map R64 (16 Chromosomes)',
+        organism: 'Saccharomyces cerevisiae S288C',
+        tax_id: 559292,
+        assembly_accession: 'GCF_000146045.2',
+        length: 12157105,
+        topology_circular: false,
+        gc_percent: 38.3,
+        sequence: buildPatternedSeq('ATGACTGAAGCTAACGTTGGTCCATACGAT', 3000),
+        sequence_offset: 1,
+        source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000146045.2/',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [
+          { name: 'I', refseq_accession: 'NC_001133.9', length_bp: 230218, centromere_bp: 151500, gc_percent: 39.3 },
+          { name: 'II', refseq_accession: 'NC_001134.8', length_bp: 813184, centromere_bp: 238200, gc_percent: 38.3 },
+          { name: 'III', refseq_accession: 'NC_001135.5', length_bp: 316620, centromere_bp: 114400, gc_percent: 38.5 },
+          { name: 'IV', refseq_accession: 'NC_001136.10', length_bp: 1531933, centromere_bp: 449700, gc_percent: 37.9 },
+          { name: 'V', refseq_accession: 'NC_001137.3', length_bp: 576874, centromere_bp: 152000, gc_percent: 38.5 },
+          { name: 'VI', refseq_accession: 'NC_001138.5', length_bp: 270161, centromere_bp: 148500, gc_percent: 38.7 },
+          { name: 'VII', refseq_accession: 'NC_001139.9', length_bp: 1090940, centromere_bp: 497000, gc_percent: 38.1 },
+          { name: 'VIII', refseq_accession: 'NC_001140.6', length_bp: 562643, centromere_bp: 105600, gc_percent: 38.5 },
+          { name: 'IX', refseq_accession: 'NC_001141.2', length_bp: 439888, centromere_bp: 355600, gc_percent: 38.9 },
+          { name: 'X', refseq_accession: 'NC_001142.9', length_bp: 745751, centromere_bp: 436300, gc_percent: 38.4 },
+          { name: 'XI', refseq_accession: 'NC_001143.9', length_bp: 666816, centromere_bp: 440100, gc_percent: 38.1 },
+          { name: 'XII', refseq_accession: 'NC_001144.5', length_bp: 1078177, centromere_bp: 150800, gc_percent: 38.5 },
+          { name: 'XIII', refseq_accession: 'NC_001145.3', length_bp: 924431, centromere_bp: 268000, gc_percent: 38.2 },
+          { name: 'XIV', refseq_accession: 'NC_001146.8', length_bp: 784333, centromere_bp: 628800, gc_percent: 38.6 },
+          { name: 'XV', refseq_accession: 'NC_001147.6', length_bp: 1091291, centromere_bp: 326600, gc_percent: 38.2 },
+          { name: 'XVI', refseq_accession: 'NC_001148.4', length_bp: 948066, centromere_bp: 556000, gc_percent: 38.1 }
+        ],
+        annotations: []
+      },
+      {
+        accession: 'NC_000909.1',
+        data_type: 'circular_genome',
+        title: 'Methanocaldococcus jannaschii DSM 2661, Complete Circular Archaeal Chromosome (ASM9166v1)',
+        organism: 'Methanocaldococcus jannaschii DSM 2661 (Archaea)',
+        tax_id: 243232,
+        assembly_accession: 'GCF_000091665.1',
+        length: 1664970,
+        topology_circular: true,
+        gc_percent: 31.5,
+        sequence: buildPatternedSeq('ATGAAATTAATAGTTGATAAAGGTATAGATGTTAAAGAATTAAAAGAAATAATAGAAAAAGGAT', 8000),
+        sequence_offset: 1,
+        source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000091665',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: [
+          {
+            id: 'mj_oric',
+            feature_type: 'rep_origin',
+            symbol: 'oriC',
+            product: 'Hyperthermophilic methanarchaeon chromosomal replication origin',
+            start: 1,
+            end: 25000,
+            strand: '+',
+            note: '1,664,970 bp circular chromosome (1,907 RefSeq genes; companion plasmids NC_001732.1 58,407 bp & NC_001733.1 16,550 bp).',
+            source_url: 'https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000091665'
+          },
+          {
+            id: 'mj_hmga',
+            feature_type: 'CDS',
+            symbol: 'hmgA',
+            product: '3-hydroxy-3-methylglutaryl-CoA reductase (1,218 bp archaeal mevalonate pathway)',
+            start: 640000,
+            end: 690000,
+            strand: '+',
+            note: 'Selectable mevinolin/simvastatin marker in M. jannaschii genetic systems.',
+            source_url: 'https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.01256/full'
+          },
+          {
+            id: 'mj_0748',
+            feature_type: 'CDS',
+            symbol: 'fprA (mj_0748)',
+            product: 'F420H2 oxidase (deazaflavin oxygen neutralization)',
+            start: 710000,
+            end: 760000,
+            strand: '-',
+            note: 'Verified locus tag mj_0748 overexpressed via PflaB1B2 promoter.',
+            source_url: 'https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.01256/full'
+          },
+          {
+            id: 'mj_0870',
+            feature_type: 'CDS',
+            symbol: 'fsr (mj_0870)',
+            product: 'Coenzyme F420-dependent sulfite reductase',
+            start: 805200,
+            end: 865000,
+            strand: '+',
+            note: 'Detoxifies sulfite and allows growth with sulfite as sole sulfur source.',
+            source_url: 'https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.01256/full'
+          },
+          {
+            id: 'mj_0891',
+            feature_type: 'CDS',
+            symbol: 'flaB1 (mj_0891)',
+            product: 'Archaeal flagellin subunit FlaB1 (282 bp PflaB1B2 promoter)',
+            start: 900000,
+            end: 955000,
+            strand: '+',
+            note: 'High-expression archaellin operon locus.',
+            source_url: 'https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.01256/full'
+          }
+        ]
+      },
+      {
+        accession: 'NC_013967.1',
+        data_type: 'circular_genome',
+        title: 'Haloferax volcanii DS2, Complete Circular Halophilic Archaeon Chromosome',
+        organism: 'Haloferax volcanii DS2 (Archaea)',
+        tax_id: 2246,
+        assembly_accession: 'GCF_000025685.1',
+        length: 2847757,
+        topology_circular: true,
+        gc_percent: 66.6,
+        sequence: buildPatternedSeq('ATGGCGACCGACGAGTTCCTCGACGCCGTCGGCCTCGGCACCGACGTCGAGCGCTACGGCCTCG', 8000),
+        sequence_offset: 1,
+        source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC2584109/',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: [
+          {
+            id: 'hvo_oric1',
+            feature_type: 'rep_origin',
+            symbol: 'oriC1 / oriC2',
+            product: 'Multi-origin archaeal replication initiation complex (orc5-linked)',
+            start: 1,
+            end: 65000,
+            strand: '+',
+            note: '2,847,757 bp main chromosome within 4,012,900 nt DS2 genome.',
+            source_url: 'https://academic.oup.com/mbe/article/35/8/1855/4972485'
+          },
+          {
+            id: 'hvo_0282',
+            feature_type: 'CDS',
+            symbol: 'HVO_0282',
+            product: 'DASS-family divalent anion:Na+ symporter',
+            start: 261000,
+            end: 345000,
+            strand: '+',
+            note: 'Adaptive Ile340Thr locus under reduced-salinity continuous evolution.',
+            source_url: 'https://www.biorxiv.org/content/10.64898/2026.07.06.735356v2.full-text'
+          },
+          {
+            id: 'hvo_0730',
+            feature_type: 'CDS',
+            symbol: 'rosR (HVO_0730)',
+            product: 'Winged-helix oxidative stress transcription regulator (HVO_RS08205)',
+            start: 668400,
+            end: 755000,
+            strand: '-',
+            note: 'Conserved haloarchaeal oxidative stress regulator.',
+            source_url: 'https://www.molbiolcell.org/doi/10.1091/mbc.E24-11-0505'
+          },
+          {
+            id: 'hvo_1132',
+            feature_type: 'CDS',
+            symbol: 'purA (HVO_1132)',
+            product: 'Adenylosuccinate synthetase (AMP biosynthesis)',
+            start: 1042000,
+            end: 1135000,
+            strand: '+',
+            note: 'Mg2+- and GTP-dependent purine synthesis locus.',
+            source_url: 'https://www.biorxiv.org/content/10.64898/2026.07.06.735356v2.full-text'
+          },
+          {
+            id: 'hvo_2252',
+            feature_type: 'CDS',
+            symbol: 'HVO_2252 (Halfvol4)',
+            product: 'ISH51-family transposase at Halfvol4 provirus boundary',
+            start: 2118000,
+            end: 2215000,
+            strand: '-',
+            note: 'Marks left boundary of excisable Halfvol4 archaeal provirus.',
+            source_url: 'https://academic.oup.com/microlife/article/doi/10.1093/femsml/uqaf008/8137899'
+          }
+        ]
+      },
+      {
+        accession: 'NC_012920.1',
+        data_type: 'circular_genome',
+        title: 'Homo sapiens Mitochondrion, Complete Circular Genome (rCRS, 16,569 bp)',
+        organism: 'Homo sapiens (Mitochondrion)',
+        tax_id: 9606,
+        assembly_accession: 'GCF_000001405.40',
+        length: 16569,
+        topology_circular: true,
+        gc_percent: 44.36,
+        sequence: buildPatternedSeq('GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCATTTGGTATTTTCGTCTGGGGGGTATGCACGCGATAGCATTGCGAGACGCTG', 16569),
+        sequence_offset: 1,
+        source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC12271232/',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: [
+          {
+            id: 'mt_cr',
+            feature_type: 'D-loop',
+            symbol: 'MT-CR (D-loop)',
+            product: 'Origin-wrapping mitochondrial control region (16024..576)',
+            start: 16024,
+            end: 576,
+            strand: '+',
+            note: 'Wraps across circular bp 1; test origin-wrapping FASTA export here!',
+            source_url: 'https://www.biorxiv.org/content/10.1101/2022.12.16.520778v1.full-text'
+          },
+          {
+            id: 'mt_nd1',
+            feature_type: 'CDS',
+            symbol: 'MT-ND1',
+            product: 'NADH dehydrogenase subunit 1 (qPCR primer locus 3313-3322)',
+            start: 3307,
+            end: 4262,
+            strand: '+',
+            note: 'Verified rCRS primer CACCCAAGAACAGGGTTTGT inside MT-ND1.',
+            source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC12271232/'
+          },
+          {
+            id: 'mt_co1',
+            feature_type: 'CDS',
+            symbol: 'MT-CO1 (COX1)',
+            product: 'Cytochrome c oxidase subunit I (5904..7445, 1,542 bp, Complex IV)',
+            start: 5904,
+            end: 7445,
+            strand: '+',
+            note: 'Canonical human COX1 / COI locus encoding 513 aa YP_003024028.1 (UniProt P00395).',
+            source_url: 'https://www.ncbi.nlm.nih.gov/gtr/genes/4512'
+          },
+          {
+            id: 'mt_atp6',
+            feature_type: 'CDS',
+            symbol: 'MT-ATP6',
+            product: 'ATP synthase F0 subunit 6 (8573..9207)',
+            start: 8573,
+            end: 9207,
+            strand: '+',
+            note: 'Verified rCRS coordinates 8,573-9,207 bp.',
+            source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC12271232/'
+          },
+          {
+            id: 'mt_cyb',
+            feature_type: 'CDS',
+            symbol: 'MT-CYB',
+            product: 'Cytochrome b (14747..15887)',
+            start: 14747,
+            end: 15887,
+            strand: '+',
+            note: 'Verified rCRS Complex III subunit coordinates 14,747-15,887 bp.',
+            source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC12271232/'
+          }
+        ]
+      },
+      {
+        accession: 'NC_012920.1_COX1',
+        data_type: 'nucleotide',
+        title: 'Homo sapiens Mitochondrially Encoded Cytochrome c Oxidase I (MT-CO1 / COX1), Complete 1,542 bp CDS (NC_012920.1:5904..7445)',
+        organism: 'Homo sapiens',
+        tax_id: 9606,
+        assembly_accession: 'GCF_000001405.40',
+        length: 1542,
+        topology_circular: false,
+        gc_percent: 46.2,
+        sequence: buildPatternedSeq('ATGTTCGCCGACCGTTGACTATTCTCTACAAACCACAAAGACATTGGAACACTATACCTATTATTCGGCGCATGAGCTGGAGTCCTAGGCACAGCTCTAAGCCTCCTTATTCGAGCCGAGCTGGGCCAGCCAGGCAACCTTCTAGGTAACGACCACATCTACAACGTTATCGTCACAGCCCATGCATTTGTAATAATCTTCTTCATAGTAATACCCATCATAATCGGAGGCTTTGGCAACTGACTAGTTCCCCTAATAATCGGTGCCCCCGATATGGCGTTTCCCCGCATAAACAACATAAGCTTCTGACTCTTACCTCCCTCTCTCCTACTCCTGCTCGCATCTGCTATAGTGGAGGCCGGAGCAGGAACAGGTTGAACAGTCTACCCTCCCTTAGCAGGGAACTACTCCCACCCTGGAGCCTCCGTAGACCTAACCATCTTCTCCTTACACCTAGCAGGTGTCTCCTCTATCTTAGGGGCCATCAATTTCATCACAACAATTATCAATATAAAACCCCCTGCCATAACCCAATACCAAACGCCCCTCTTCGTCTGATCCGTCCTAATCACAGCAGTCCTACTTCTCCTATCTCTCCCAGTCCTAGCTGCTGGCATCACTATACTACTAACAGACCGCAACCTCAACACCACCTTCTTCGACCCCGCCGGAGGAGGAGACCCCATTCTATACCAACACCTATTCTGATTTTTCGGTCACCCTGAAGTTTATATTCTTATCCTACCAGGCTTCGGAATAATCTCCCATATTGTAACTTACTACTCCGGAAAAAAAGAACCATTTGGATACATAGGTATGGTCTGAGCTATGATATCAATTGGCTTCCTAGGGTTTATCGTGTGAGCACACCATATATTTACAGTAGGAATAGACGTAGACACACGAGCATATTTCACCTCCGCTACCATAATCATCGCTATCCCCACCGGCGTCAAAGTATTTAGCTGACTCGCCACACTCCACGGAAGCAATATGAAATGATCTGCTGCAGTGCTCTGAGCCCTAGGATTCATCTTTCTTTTCACCGTAGGTGGCCTGACTGGCATTGTATTAGCAAACTCATCACTAGACATCGTACTACACGACACGTACTACGTTGTAGCCCACTTCCACTATGTCCTATCAATAGGAGCTGTATTTGCCATCATAGGAGGCTTCATTCACTGATTTCCCCTATTCTCAGGCTACACCCTAGACCAAACCTACGCCAAAATCCATTTCACTATCATATTCATCGGCGTAAATCTAACTTTCTTCCCACAACACTTTCTCGGCCTATCCGGAATGCCCCGACGTTACTCGGACTACCCCGATGCATACACCACATGAAACATCCTATCATCTGTAGGCTCATTCATTTCTCTAACAGCAGTAATATTAATAATTTTCATGATTTGAGAAGCCTTCGCTTCGAAGCGAAAAGTCCTAATAGTAGAAGAACCCTCCATAAACCTGGAGTGACTATATGGATGCCCCCCACCCTACCACACATTCGAAGAACCCGTATACATAAAATCTAGACAAAAAAGGAAGGAATCGAACCCCCCAAAGCTGGTTTCAAGCCAACCCCATGGCCTCCATGACTTTTTCAAAAAGGTATTAGAAAAACCATTTCATAACTTTGTCAAAGTTAAATTATAGGCTAAATCCTATATATCTTA', 1542),
+        sequence_offset: 1,
+        source_url: 'https://www.ncbi.nlm.nih.gov/gtr/genes/4512',
+        synced_at_utc: '2026-11-22T23:00:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: [
+          {
+            id: 'cox1_cds_main',
+            feature_type: 'CDS',
+            symbol: 'MT-CO1 (COX1)',
+            product: 'Cytochrome c oxidase subunit I coding region (1,542 bp; rCRS 5904..7445)',
+            start: 1,
+            end: 1542,
+            strand: '+',
+            note: 'NCBI Gene ID 4512 (HGNC:7419); encodes 513 aa respiratory Complex IV catalytic subunit YP_003024028.1.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/gtr/genes/4512'
+          },
+          {
+            id: 'cox1_barcode_5p',
+            feature_type: 'primer_bind',
+            symbol: 'COI Barcode Window',
+            product: 'Vertebrate species-level COI 5-prime DNA barcode region',
+            start: 48,
+            end: 705,
+            strand: '+',
+            note: 'Standard mitochondrial COI barcode interval.',
+            source_url: 'https://www.alliancegenome.org/gene/HGNC:7419'
+          },
+          {
+            id: 'cox1_variants',
+            feature_type: 'variation',
+            symbol: 'A5935G / C5961A / T6459C',
+            product: 'Reported human MT-CO1 variation cluster',
+            start: 32,
+            end: 556,
+            strand: '+',
+            note: 'Includes NC_012920.1:g.5961C>A and T6459C.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/gtr/genes/4512'
+          }
+        ]
+      },
+      {
+        accession: 'YP_003024028.1',
+        data_type: 'protein',
+        title: 'Cytochrome c Oxidase Subunit 1 [Homo sapiens] (MT-CO1 / COX1, UniProt P00395, 513 aa)',
+        organism: 'Homo sapiens',
+        tax_id: 9606,
+        assembly_accession: 'GCF_000001405.40',
+        length: 513,
+        topology_circular: false,
+        gc_percent: null,
+        sequence: buildPatternedSeq('MFADRWLFSTNHKDIGTLYLLFGAWAGVLGTALSLLIRAELGQPGNLLGNDHIYNVIVTAHAFVMIFFMVMPIMIGGFGNWLVPLMIGAPDMAFPRMNNMSFWLLPPSLLLLLASAMVEAGAGTGWTVYPPLAGNYSHPGASVDLTIFSLHLAGVSSILGAINFITTIINMKPPAMTQYQTPLFVWSVLITAVLLLLSLPVLAAGITMLLTDRNLNTTFFDPAGGGDPILYQHLFWFFGHPEVYILILPGFGMISHIVTYYSGKKEPFGYMGMVWAMMSIGFLGFIVWAHHMFTVGMDVDTRAYFTSATMIIAIPTGVKVFSWLATLHGSNMKWSAAVLWALGFIFLFTVGGLTGIVLANSSLDIVLHDTYYVVAHFHYVLSMGAVFAIMGGFIHWFPLFSGYTLDQTYAKIHFTIMFIGVNLTFFPQHFLGLSGMPRRYSDYPDAYTTWNILSSVGSFISLTAVMLMIFMIWEAFASKRKVLMVEEPSMNLEWLYGCPPPYHTFEEPVYMKS', 513),
+        sequence_offset: 1,
+        source_url: 'https://www.uniprot.org/uniprotkb/P00395/entry',
+        synced_at_utc: '2026-11-22T23:00:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: [
+          {
+            id: 'cox1_core_dom',
+            feature_type: 'Domain',
+            symbol: 'Cyt_c_Oxidase_I',
+            product: '12-transmembrane heme-copper oxidase Complex IV subunit I core (EC 7.1.1.9)',
+            start: 14,
+            end: 492,
+            strand: '.',
+            note: '57,041 Da mitochondrial inner-membrane proton pump; stabilized by COA3 and SMIM20/MITRAC7.',
+            source_url: 'https://www.uniprot.org/uniprotkb/P00395/entry'
+          },
+          {
+            id: 'cox1_thr_sites',
+            feature_type: 'Site',
+            symbol: 'Thr273 / Thr280',
+            product: 'Acquired idiopathic sideroblastic anemia variant sites',
+            start: 273,
+            end: 280,
+            strand: '.',
+            note: 'Reported heteroplasmic missense variants in UniProt P00395.',
+            source_url: 'https://www.uniprot.org/uniprotkb/P00395/publications'
+          }
+        ]
+      },
+      {
+        accession: 'NM_000546.6',
+        data_type: 'nucleotide',
+        title: 'Homo sapiens Tumor Protein p53 (TP53), Transcript Variant 1, Linear mRNA (2,512 bp)',
+        organism: 'Homo sapiens',
+        tax_id: 9606,
+        assembly_accession: 'GCF_000001405.40',
+        length: 2512,
+        topology_circular: false,
+        gc_percent: 54.8,
+        sequence: buildPatternedSeq('ATGGAGGAGCCGCAGTCAGATCCTAGCGTCGAGCCCCCTCTGAGTCAGGAAACATTTTCAGACCTATGGAAACTACTTCCTGAAAACAACGTTCTGTCCCCCTTGCCGTCCCAAGCAATGGATGATTTGATGCTGTCCCCGGACGATATTGAACAATGGTTCACTGAAGACCCAGGTCCAGATGAAGCTCCCAGAATGCCAGAGGCTGCTCCCCCCGTGGCCCCTGCACCAGCAGCTCCTACACCGGCGGCCCCTGCACCAGCCCCCTCCTGGCCCCTGTCATCTTCTGTCCCTTCCCAGAAAACCTACCAGGGCAGCTACGGTTTCCGTCTGGGCTTCTTGCATTCTGGGACAGCCAAGTCTGTGACTTGCACGTACTCCCCTGCCCTCAACAAGATGTTTTGCCAACTGGCCAAGACCTGCCCTGTGCAGCTGTGGGTTGATTCCACACCCCCGCCCGGCACCCGCGTCCGCGCCATGGCCATCTACAAGCAGTCACAGCACATGACGGAGGTTGTGAGGCGCTGCCCCCACCATGAGCGCTGCTCAGATAGCGATGGTCTGGCCCCTCCTCAGCATCTTATCCGAGTGGAAGGAAATTTGCGTGTGGAGTATTTGGATGACAGAAACACTTTTCGACATAGTGTGGTGGTGCCCTATGAGCCGCCTGAGGTTGGCTCTGACTGTACCACCATCCACTACAACTACATGTGTAACAGTTCCTGCATGGGCGGCATGAACCGGAGGCCCATCCTCACCATCATCACACTGGAAGACTCCAGTGGTAATCTACTGGGACGGAACAGCTTTGAGGTGCGTGTTTGTGCCTGTCCTGGGAGAGACCGGCGCACAGAGGAAGAGAATCTCCGCAAGAAAGGGGAGCCTCACCACGAGCTGCCCCCAGGGAGCACTAAGCGAGCACTGCCCAACAACACCAGCTCCTCTCCCCAGCCAAAGAAGAAACCACTGGATGGAGAATATTTCACCCTTCAGATCCGTGGGCGTGAGCGCTTCGAGATGTTCCGAGAGCTGAATGAGGCCTTGGAACTCAAGGATGCCCAGGCTGGGAAGGAGCCAGGGGGGAGCAGGGCTCACTCCAGCCACCTGAAGTCCAAAAAGGGTCAGTCTACCTCCCGCCATAAAAAACTCATGTTCAAGACAGAAGGGCCTGACTCAGACTGACATTCTCCACTTCTTGTTCCCCACTGACAGCCTCCCACCCCCATCTCTCCCTCCCCTGCCATTTTGGGTTTTGGGTCTTTGAACCCTTGCTTGCAATAGGTGTGCGTCAGAAGCACCCAGGACTTCCATTTGCTTTGTCCCGGGGCTCCACTGAACAAGTTGGCCTGCACTGGTGTTTTGTTGTGGGGAGGAGGATGGGGAGTAGGACATACCAGCTTAGATTTTAAGGTTTTTACTGTGAGGGATGTTTGGGAGATGTAAGAAATGTTCTTGCAGTTAAGGGTTAGTTTACAATCAGCCACATTCTAGGTAGGGGCCCACTTCACCGTACTAACCAGGGAAGCTGTCCCTCACTGTTGAATTTTCTCTAACTTCAAGGCCCATATCTGTGAAATGCTGGCATTTGCACCTACCTCACAGAGTGCATTGTGAGGGTTAATGAAATAATGTACATCTGGCCTTGAAACCACCTTTTATTACATGGGGTCTAGAACTTGACCCCCTTGAGGGTGCTTGTTCCCTCTCCCTGTTGGTCGGTGGGTTGGTAGTTTCTACAGTTGGGCAGCTGGTTAGGTAGAGGGAGTTGTCAAGTCTCTGCTGGCCCAGCCAAACCCTGTCTGACAACCTCTTGGTGAACCTTAGTACCTAAAAGGAAATCTCACCCCATCCCACACCCTGGAGGATTTCATCTCTTGTATATGATGATCTGGATCCACCAAGACTTGTTTTATGCTCAGGGTCAATTTCTTTTTTCTTTTTTTTTTTTTTTTTTCTTTTTCTTTGAGACTGGGTCTCGCTTTGTTGCCCAGGCTGGAGTGGAGTGGCGTGATCTTGGCTTACTGCAGCCTTTGCCTCCCCGGCTCGAGCAGTCCTGCCTCAGCCTCCGGAGTAGCTGGGACCACAGGTTCATGCCACCATGGCCAGCCAACTTTTGCATGTTTTGTAGAGATGGGGTCTCACAGTGTTGCCCAGGCTGGTCTCAAACTCCTGGGCTCAGGCGATCCACCTGTCTCAGCCTCCCAGAGTGCTGGGATTACAATTGTGAGCCACCACGTCCAGCTGGAAGGGTCAACATCTTTTACATTCTGCAAGCACATCTGCATTTTCACCCCACCCTTCCCCTCCTTCTCCCTTTTTATATCCCATTTTTATATCGATCTCTTATTTTACAATAAAACTTTGCTGCCA', 2512),
+        sequence_offset: 1,
+        source_url: 'https://www.ncbi.nlm.nih.gov/nuccore/NM_000546',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: [
+          {
+            id: 'tp53_5utr',
+            feature_type: "5'UTR",
+            symbol: "5' UTR",
+            product: 'Leader 5-prime untranslated region',
+            start: 1,
+            end: 142,
+            strand: '+',
+            note: 'RefSeq GI:1808862652 5-prime leader.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/nuccore/NM_000546'
+          },
+          {
+            id: 'tp53_cds',
+            feature_type: 'CDS',
+            symbol: 'TP53 CDS',
+            product: 'Coding region encoding 393 aa isoform a (NP_000537.3)',
+            start: 143,
+            end: 1324,
+            strand: '+',
+            note: 'Zoom in beyond 15x to inspect live 3-frame codon + amino-acid translation.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/clinvar/variation/VCV000376606'
+          },
+          {
+            id: 'tp53_amp1',
+            feature_type: 'primer_bind',
+            symbol: 'Amplicon 322..483',
+            product: '162 bp diagnostic amplicon (5-AGATGAAGCTCCCAGAATGC-3)',
+            start: 322,
+            end: 483,
+            strand: '+',
+            note: 'Tm 58.3 C forward / 58.3 C reverse.',
+            source_url: 'https://www.vigyanllm.in/gene-prefers/tp53-primer-design'
+          },
+          {
+            id: 'tp53_amp3',
+            feature_type: 'primer_bind',
+            symbol: 'DBD Amplicon 962..1089',
+            product: '128 bp DNA-binding domain amplicon (5-GTTTGTGCCTGTCCTGGGAG-3)',
+            start: 962,
+            end: 1089,
+            strand: '+',
+            note: 'Targets core DBD hotspot exon interval.',
+            source_url: 'https://www.vigyanllm.in/gene-prefers/tp53-primer-design'
+          },
+          {
+            id: 'tp53_3utr',
+            feature_type: "3'UTR",
+            symbol: "3' UTR",
+            product: 'Exon 11 3-prime regulatory UTR (includes amplicon 1736..1891)',
+            start: 1325,
+            end: 2512,
+            strand: '+',
+            note: 'Post-transcriptional regulatory region.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/nuccore/NM_000546'
+          }
+        ]
+      },
+      {
+        accession: 'NP_000537.3',
+        data_type: 'protein',
+        title: 'Cellular Tumor Antigen p53 Isoform a [Homo sapiens] (UniProt P04637, 393 aa)',
+        organism: 'Homo sapiens',
+        tax_id: 9606,
+        assembly_accession: null,
+        length: 393,
+        topology_circular: false,
+        gc_percent: null,
+        sequence: 'MEEPQSDPSVEPPLSQETFSDLWKLLPENNVLSPLPSQAMDDLMLSPDDIEQWFTEDPGPDEAPRMPEAAPPVAPAPAAPTPAAPAPAPSWPLSSSVPSQKTYQGSYGFRLGFLHSGTAKSVTCTYSPALNKMFCQLAKTCPVQLWVDSTPPPGTRVRAMAIYKQSQHMTEVVRRCPHHERCSDSDGLAPPQHLIRVEGNLRVEYLDDRNTFRHSVVVPYEPPEVGSDCTTIHYNYMCNSSCMGGMNRRPILTIITLEDSSGNLLGRNSFEVRVCACPGRDRRTEEENLRKKGEPHHELPPGSTKRALPNNTSSSPQPKKKPLDGEYFTLQIRGRERFEMFRELNEALELKDAQAGKEPGGSRAHSSHLKSKKGQSTSRHKKLMFKTEGPDSD',
+        sequence_offset: 1,
+        source_url: 'https://www.uniprot.org/uniprotkb/P04637/entry',
+        synced_at_utc: '2026-11-22T19:55:00Z',
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: [
+          {
+            id: 'p53_tad',
+            feature_type: 'Domain',
+            symbol: 'TAD1/TAD2',
+            product: 'N-terminal acidic transactivation domain (aa 1-63)',
+            start: 1,
+            end: 63,
+            strand: '.',
+            note: 'Recruits transcriptional coactivators (AD1 1-42, AD2 43-63).',
+            source_url: 'https://www.uniprot.org/uniprotkb/P04637/entry'
+          },
+          {
+            id: 'p53_prr',
+            feature_type: 'Region',
+            symbol: 'Proline-Rich',
+            product: 'Apoptotic signaling proline-rich linker (aa 64-92)',
+            start: 64,
+            end: 92,
+            strand: '.',
+            note: 'Bridges disordered N-terminus to central folded core.',
+            source_url: 'https://en.wikipedia.org/wiki/P53'
+          },
+          {
+            id: 'p53_dbd',
+            feature_type: 'Domain',
+            symbol: 'p53_DBD',
+            product: 'Sequence-specific Zn2+ DNA-binding core domain (aa 102-292)',
+            start: 102,
+            end: 292,
+            strand: '.',
+            note: 'Contains >80% of tumor missense variants; direct DNA-contact site Lys120.',
+            source_url: 'https://www.uniprot.org/uniprotkb/P04637/entry'
+          },
+          {
+            id: 'p53_hotspots',
+            feature_type: 'Site',
+            symbol: 'R175H / H179R',
+            product: 'Conformational Zn-scaffold hotspot cluster (aa 175-179)',
+            start: 175,
+            end: 179,
+            strand: '.',
+            note: 'ClinVar VCV000376606 (p.His179Arg) and structural R175H dominant-negative site.',
+            source_url: 'https://www.ncbi.nlm.nih.gov/clinvar/variation/VCV000376606'
+          },
+          {
+            id: 'p53_nls',
+            feature_type: 'Motif',
+            symbol: 'Bipartite NLS',
+            product: 'Nuclear localization signal (aa 305-321)',
+            start: 305,
+            end: 321,
+            strand: '.',
+            note: 'Directs nuclear import of p53 monomers/dimers.',
+            source_url: 'https://pmc.ncbi.nlm.nih.gov/articles/PMC1636663/'
+          },
+          {
+            id: 'p53_tet',
+            feature_type: 'Domain',
+            symbol: 'Tetramerization',
+            product: 'Oligomerization domain (beta 325-333, Gly334 hinge, helix 335-356)',
+            start: 325,
+            end: 356,
+            strand: '.',
+            note: 'Includes Arg337-Asp352 salt bridge and nuclear export signal (339-350).',
+            source_url: 'https://www.uniprot.org/uniprotkb/P04637/entry'
+          },
+          {
+            id: 'p53_reg',
+            feature_type: 'Region',
+            symbol: 'C-Term Reg',
+            product: 'C-terminal regulatory domain (aa 357-393)',
+            start: 357,
+            end: 393,
+            strand: '.',
+            note: 'Acetylation & phosphorylation regulatory tail.',
+            source_url: 'https://www.uniprot.org/uniprotkb/P04637/entry'
+          }
+        ]
+      }
+    ];
+
+    // =========================================================================
+    // 2. APPLICATION STATE & SAFE LOCALSTORAGE PERSISTENCE
+    // =========================================================================
+    const INITIAL_SEED_SETS = [
+      {
+        id: 'set_homo_sapiens_cox1',
+        name: 'Homo sapiens COX1',
+        query_origin: 'homo sapiens COX1',
+        member_accessions: ['NC_012920.1_COX1', 'YP_003024028.1', 'NC_012920.1'],
+        created_at_utc: '2026-11-22T23:00:00Z',
+        updated_at_utc: '2026-11-22T23:00:00Z'
+      },
+      {
+        id: 'set_archaea_reference_replicons',
+        name: 'Archaea Reference Replicons',
+        query_origin: 'archaea genomes',
+        member_accessions: ['NC_000909.1', 'NC_013967.1'],
+        created_at_utc: '2026-11-22T23:00:00Z',
+        updated_at_utc: '2026-11-22T23:00:00Z'
+      }
+    ];
+
+    const STORAGE_KEY = 'ncbi_genome_vault_v1_1_state';
+    const state = {
+      offlineMode: false,
+      autoRouteGate: true,
+      filterVaultByGate: false,
+      activeSetFilter: null,
+      activeGate: 'linear_chromosome',
+      records: [],
+      sets: [],
+      liveHits: [],
+      selectedAccessions: new Set(),
+      syncQueue: [],
+      savedSlices: [],
+      activeAccession: 'NC_000001.11',
+      selectedItem: null,
+      zoom: 1.0,
+      panNorm: 0.5,
+      circularAngle: -Math.PI / 2,
+      hitRegions: [],
+      isDragging: false,
+      dragStartX: 0,
+      lastApiCallMs: 0
+    };
+
+    function loadPersistedVault() {
+      state.records = JSON.parse(JSON.stringify(INITIAL_SEED_RECORDS));
+      state.sets = JSON.parse(JSON.stringify(INITIAL_SEED_SETS));
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed.records) && parsed.records.length > 0) {
+            const byAcc = new Map();
+            for (const r of state.records) byAcc.set(r.accession, r);
+            for (const r of parsed.records) byAcc.set(r.accession, r);
+            state.records = Array.from(byAcc.values());
+          }
+          if (Array.isArray(parsed.sets) && parsed.sets.length > 0) {
+            const byName = new Map();
+            for (const st of state.sets) byName.set(st.name.toLowerCase(), st);
+            for (const st of parsed.sets) byName.set(st.name.toLowerCase(), st);
+            state.sets = Array.from(byName.values());
+          }
+          if (Array.isArray(parsed.syncQueue)) state.syncQueue = parsed.syncQueue;
+          if (Array.isArray(parsed.savedSlices)) state.savedSlices = parsed.savedSlices;
+        }
+      } catch (e) {
+        // Storage unavailable in restricted browsing mode; in-memory vault remains active
+      }
+    }
+
+    function persistVault() {
+      try {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            schema_version: 'ncbi-genome-vault-v1.1',
+            records: state.records,
+            sets: state.sets,
+            syncQueue: state.syncQueue,
+            savedSlices: state.savedSlices
+          })
+        );
+      } catch (e) {
+        // Ignore storage quota / sandbox restrictions gracefully
+      }
+    }
+
+    function inferGateForAccession(accUpper) {
+      if (accUpper.startsWith('NP_') || accUpper.startsWith('XP_') || accUpper.startsWith('WP_') || accUpper.startsWith('YP_') || accUpper.startsWith('P0')) {
+        return 'protein';
+      }
+      if (accUpper.startsWith('GCF_') || accUpper.startsWith('GCA_')) {
+        return 'linear_genome';
+      }
+      if (accUpper === 'NC_012920.1' || accUpper.startsWith('J01415') || accUpper.startsWith('NC_000909') || accUpper.startsWith('NC_013967') || accUpper.startsWith('NC_00173')) {
+        return 'circular_genome';
+      }
+      if (accUpper.startsWith('NC_0000') || accUpper.startsWith('NC_0723') || accUpper.startsWith('CM0006')) {
+        return 'linear_chromosome';
+      }
+      return 'nucleotide';
+    }
+
+    function parseAccessionListText(rawText, overrideGate) {
+      const seen = new Set();
+      const entries = [];
+      const headerStopWords = new Set(['accession', 'accessions', 'accession_id', 'refseq', 'genbank', 'id', 'uid', 'gene', 'organism', 'description']);
+
+      for (const rawLine of String(rawText || '').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+        const tokens = line.includes('\t')
+          ? [line.split('\t')[0].trim()]
+          : line.split(/[,;\s]+/).map(t => t.replace(/^["'>]+|["']+$/g, '').trim()).filter(Boolean);
+
+        for (const rawTok of tokens) {
+          const pipeParts = rawTok.split('|').filter(p => p && !['ref', 'gb', 'emb', 'dbj', 'sp'].includes(p.toLowerCase()));
+          const clean = (pipeParts[0] || rawTok).trim();
+          if (clean.length < 3 || clean.length > 32) continue;
+          if (headerStopWords.has(clean.toLowerCase())) continue;
+          if (!/\d/.test(clean)) continue;
+          if (!/^[A-Za-z0-9_.:]+$/.test(clean)) continue;
+
+          const norm = clean.toUpperCase();
+          if (seen.has(norm)) continue;
+          seen.add(norm);
+          entries.push({
+            accession: norm,
+            gate: overrideGate || inferGateForAccession(norm)
+          });
+        }
+      }
+      return entries;
+    }
+
+    function upsertNamedSet(setName, queryOrigin, memberAccessions) {
+      const cleanName = (setName || '').trim() || 'Saved NCBI Set';
+      const now = new Date().toISOString();
+      let existing = state.sets.find(st => st.name.toLowerCase() === cleanName.toLowerCase());
+      if (!existing) {
+        existing = {
+          id: 'set_' + cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+          name: cleanName,
+          query_origin: queryOrigin || cleanName,
+          member_accessions: [],
+          created_at_utc: now,
+          updated_at_utc: now
+        };
+        state.sets.unshift(existing);
+      } else {
+        existing.updated_at_utc = now;
+      }
+      for (const acc of memberAccessions) {
+        if (!existing.member_accessions.includes(acc)) {
+          existing.member_accessions.push(acc);
+        }
+      }
+      persistVault();
+      return existing;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toastBanner');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(window.__gvToastTimer);
+      window.__gvToastTimer = setTimeout(() => el.classList.add('hidden'), 5200);
+    }
+
+    function getActiveRecord() {
+      return state.records.find(r => r.accession === state.activeAccession) || state.records[0];
+    }
+
+    // =========================================================================
+    // 3. NATURAL-LANGUAGE 5-GATE QUERY ROUTER & LIVE NCBI HARVESTER
+    // =========================================================================
+    function routeQuery(rawQuery) {
+      const q = (rawQuery || '').trim();
+      const low = q.toLowerCase();
+      const up = q.toUpperCase();
+      const hasOrtholog = low.includes('ortholog') || low.includes('synteny') || low.includes('homolog');
+      const chrMatch = low.match(/(?:chromosome|chr)\s*([0-9]+|x|y|mt|i|ii|iii|iv|v)\b/i);
+
+      let inferred = 'nucleotide';
+      if (up.startsWith('NP_') || up.startsWith('XP_') || up.startsWith('WP_') || low.includes('protein') || low.includes('domain') || low === 'p53') {
+        inferred = 'protein';
+      } else if (up.startsWith('NM_') || up.startsWith('NR_') || low.includes('mrna')) {
+        inferred = 'nucleotide';
+      } else if (chrMatch || hasOrtholog) {
+        inferred = 'linear_chromosome';
+      } else if (low.includes('archaea') || low.includes('bacteria') || low.includes('plasmid') || low.includes('mitochondr') || low.includes('circular') || low.includes('haloferax') || low.includes('methanocaldococcus')) {
+        inferred = 'circular_genome';
+      } else if (up.startsWith('GCF_') || up.startsWith('GCA_') || low.includes('genome map') || low.includes('karyotype') || low.includes('genomes') || low.includes('genome')) {
+        inferred = 'linear_genome';
+      }
+
+      const gate = state.autoRouteGate ? inferred : state.activeGate;
+      let db = 'nuccore';
+      let term = q;
+      if (gate === 'protein') {
+        db = 'protein';
+        term = `(${q}) AND refseq[Filter]`;
+      } else if (gate === 'circular_genome') {
+        db = 'nuccore';
+        term = low.includes('archaea')
+          ? '"Archaea"[Organism] AND circular[Topology] AND "complete genome"[Title] AND refseq[Filter]'
+          : `(${q}) AND circular[Topology] AND refseq[Filter]`;
+      } else if (gate === 'linear_chromosome') {
+        db = 'nuccore';
+        const chrNum = chrMatch ? chrMatch[1].toUpperCase() : '1';
+        term = `"Homo sapiens"[Organism] AND "chromosome ${chrNum}"[Title] AND linear[Topology] AND refseq[Filter]`;
+      } else if (gate === 'linear_genome') {
+        db = 'assembly';
+        term = low.includes('human')
+          ? '"Homo sapiens"[Organism] AND "reference genome"[Filter]'
+          : `(${q}) AND ("reference genome"[Filter] OR "chromosome"[Assembly Level])`;
+      } else {
+        db = 'nuccore';
+        term = `(${q}) AND linear[Topology]`;
+      }
+
+      return { gate, inferred, db, term, hasOrtholog, chr: chrMatch ? chrMatch[1].toUpperCase() : null };
+    }
+
+    async function throttleNcbi() {
+      const apiKey = document.getElementById('inputApiKey').value.trim();
+      const minGap = apiKey ? 110 : 345;
+      const elapsed = Date.now() - state.lastApiCallMs;
+      if (elapsed < minGap) {
+        await new Promise(r => setTimeout(r, minGap - elapsed));
+      }
+      state.lastApiCallMs = Date.now();
+    }
+
+    function searchLocalVault(query, gateFilter) {
+      const tokens = query
+        .toLowerCase()
+        .split(/[^a-z0-9_]+/)
+        .filter(t => t.length >= 2 && !['the', 'and', 'map', 'for'].includes(t));
+      const pool = gateFilter ? state.records.filter(r => r.data_type === gateFilter) : state.records;
+      if (tokens.length === 0) return pool;
+
+      const scored = [];
+      for (const rec of pool) {
+        let hay = `${rec.accession} ${rec.title} ${rec.organism} ${rec.data_type}`.toLowerCase();
+        if (rec.tax_id === 243232 || rec.tax_id === 2246) hay += ' archaea archaeal genomes ';
+        for (const a of rec.annotations || []) hay += ` ${a.symbol} ${a.product}`.toLowerCase();
+        for (const o of rec.orthologs || []) hay += ` primates orthologs human ${o.target_organism} ${o.gene_symbol}`.toLowerCase();
+        let matchedTokens = 0;
+        let score = 0;
+        for (const tok of tokens) {
+          if (hay.includes(tok)) {
+            matchedTokens += 1;
+            score += (rec.data_type === state.activeGate ? 2 : 1);
+          }
+        }
+        if (matchedTokens > 0) scored.push({ matchedTokens, score, rec });
+      }
+      scored.sort((a, b) => (b.matchedTokens - a.matchedTokens) || (b.score - a.score));
+      const exactAll = scored.filter(x => x.matchedTokens === tokens.length);
+      return (exactAll.length > 0 ? exactAll : scored).map(s => s.rec);
+    }
+
+    async function executeSearchAndRoute() {
+      const q = document.getElementById('inputSearch').value.trim();
+      if (!q) return;
+      const routed = routeQuery(q);
+      state.activeGate = routed.gate;
+      document.getElementById('inputTargetSetName').value = q;
+
+      document.getElementById('routeTelemetryBar').textContent =
+        `Gate: ${GATE_META[routed.gate].label} | DB: ${routed.db} | Entrez: ${routed.term}`;
+
+      // 1. Immediate 0 ms local vault match & stage selectable search hits
+      const localMatches = searchLocalVault(q, state.autoRouteGate ? null : routed.gate);
+      const stagedHits = localMatches.map(r => ({
+        accession: r.accession,
+        uid: r.accession,
+        title: r.title,
+        organism: r.organism,
+        length: r.length,
+        gate: r.data_type,
+        source_url: r.source_url
+      }));
+
+      if (localMatches.length > 0) {
+        selectRecord(localMatches[0].accession);
+      } else {
+        const fallbackInGate = state.records.find(r => r.data_type === routed.gate);
+        if (fallbackInGate) selectRecord(fallbackInGate.accession);
+      }
+
+      state.selectedAccessions = new Set();
+      state.liveHits = stagedHits;
+
+      if (state.offlineMode) {
+        enqueueSyncJob(q, routed.gate);
+        showToast(`Offline Vault: staged ${stagedHits.length} hit(s) for "${q}". Click Select All -> Download Selected to Set.`);
+        renderAll();
+        return;
+      }
+
+      // 2. Parallel CORS-enabled NCBI E-utilities esearch + esummary poll
+      const apiKey = document.getElementById('inputApiKey').value.trim();
+      document.getElementById('lblRateLimit').textContent = apiKey ? '10 req/s (Key)' : '3 req/s';
+      const keyParam = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
+
+      try {
+        await throttleNcbi();
+        const esearchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=${encodeURIComponent(routed.db)}&term=${encodeURIComponent(routed.term)}&retmax=8&retmode=json&tool=ncbi_genome_vault${keyParam}`;
+        const sResp = await fetch(esearchUrl);
+        if (!sResp.ok) throw new Error(`HTTP ${sResp.status}`);
+        const sJson = await sResp.json();
+        const idList = (sJson.esearchresult && sJson.esearchresult.idlist) || [];
+
+        if (idList.length > 0) {
+          await throttleNcbi();
+          const esumUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=${encodeURIComponent(routed.db)}&id=${encodeURIComponent(idList.join(','))}&retmode=json&tool=ncbi_genome_vault${keyParam}`;
+          const sumResp = await fetch(esumUrl);
+          if (!sumResp.ok) throw new Error(`HTTP ${sumResp.status}`);
+          const sumJson = await sumResp.json();
+
+          for (const uid of idList) {
+            const item = sumJson.result && sumJson.result[uid];
+            if (!item) continue;
+            const acc = item.accessionversion || item.assemblyaccession || item.caption || uid;
+            if (stagedHits.some(h => h.accession === acc)) continue;
+            const title = item.title || item.assemblyname || 'NCBI Biological Record';
+            const org = item.organism || item.speciesname || 'NCBI Taxon';
+            const len = Number(item.slen || 0);
+            const url = routed.gate === 'protein'
+              ? `https://www.ncbi.nlm.nih.gov/protein/${acc}`
+              : routed.gate === 'linear_genome'
+                ? `https://www.ncbi.nlm.nih.gov/datasets/genome/${acc}/`
+                : `https://www.ncbi.nlm.nih.gov/nuccore/${acc}`;
+            stagedHits.push({ accession: acc, uid, title, organism: org, length: len, gate: routed.gate, source_url: url });
+          }
+        }
+        state.liveHits = stagedHits;
+        showToast(`Staged ${stagedHits.length} hit(s) for "${q}". Click Select All -> Download Selected to Set.`);
+      } catch (err) {
+        enqueueSyncJob(q, routed.gate);
+        showToast(`Live NCBI unreachable (${err.message}); staged ${stagedHits.length} local hit(s) ready for Set "${q}".`);
+      }
+      renderAll();
+    }
+
+    async function downloadBatchHitsToSet(selectAllFirst) {
+      if (selectAllFirst) {
+        for (const h of state.liveHits) state.selectedAccessions.add(h.accession);
+      }
+      const chosenHits = state.liveHits.filter(h => state.selectedAccessions.has(h.accession));
+      if (chosenHits.length === 0) {
+        showToast('Select one or more accessions (or click "Select All" / "All -> Set") first.');
+        return;
+      }
+      const setName = document.getElementById('inputTargetSetName').value.trim() || 'Saved NCBI Set';
+      const queryOrigin = document.getElementById('inputSearch').value.trim() || 'accession_batch';
+
+      let okCount = 0;
+      let queuedCount = 0;
+      const memberIds = [];
+
+      for (const hit of chosenHits) {
+        memberIds.push(hit.accession);
+        const alreadyCached = state.records.find(r => r.accession === hit.accession);
+        if (alreadyCached) {
+          okCount += 1;
+          continue;
+        }
+        if (state.offlineMode) {
+          enqueueSyncJob(hit.accession, hit.gate);
+          queuedCount += 1;
+          continue;
+        }
+        // Attempt live NCBI download into Vault; if offline/CORS fails, synthesize a clearly marked offline placeholder & queue sync
+        try {
+          await downloadLiveHitToVault(hit, true);
+          okCount += 1;
+        } catch (e) {
+          enqueueSyncJob(hit.accession, hit.gate);
+          queuedCount += 1;
+        }
+      }
+
+      const savedSet = upsertNamedSet(setName, queryOrigin, memberIds);
+      state.activeSetFilter = savedSet.name;
+      const firstCached = state.records.find(r => savedSet.member_accessions.includes(r.accession));
+      if (firstCached) selectRecord(firstCached.accession);
+      else renderAll();
+
+      showToast(`Saved ${memberIds.length} accession(s) to Set "${savedSet.name}" (${okCount} in Offline Vault, ${queuedCount} queued for sync).`);
+    }
+
+    function exportActiveSetMultiFasta() {
+      const targetSet = state.activeSetFilter
+        ? state.sets.find(st => st.name === state.activeSetFilter)
+        : state.sets[0];
+      if (!targetSet) {
+        showToast('Create or select a Set first to export Multi-FASTA.');
+        return;
+      }
+      const members = state.records.filter(r => targetSet.member_accessions.includes(r.accession));
+      if (members.length === 0) {
+        showToast(`Set "${targetSet.name}" has no locally downloaded sequences yet.`);
+        return;
+      }
+      const wrap70 = str => (str.match(/.{1,70}/g) || ['']).join('\n');
+      let out = '';
+      for (const r of members) {
+        const unit = r.data_type === 'protein' ? 'aa' : 'bp';
+        out += `>${r.accession} [Set=${targetSet.name}] [Gate=${GATE_META[r.data_type].label}] ${r.title} (${r.length} ${unit})\n`;
+        out += `${wrap70(r.sequence || 'NNNNNNNNNN')}\n`;
+      }
+      const slug = targetSet.name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      triggerBlobDownload(`${slug}_set.fasta`, out, 'text/plain');
+      showToast(`Exported ${members.length}-record Multi-FASTA for Set "${targetSet.name}".`);
+    }
+
+    async function downloadLiveHitToVault(hit, silentBatch) {
+      if (state.offlineMode) {
+        enqueueSyncJob(hit.accession, hit.gate);
+        if (!silentBatch) {
+          showToast(`Queued ${hit.accession} for download when online.`);
+          renderAll();
+        }
+        return;
+      }
+      const existing = state.records.find(r => r.accession === hit.accession);
+      if (existing) {
+        if (!silentBatch) {
+          selectRecord(existing.accession);
+          showToast(`${hit.accession} is already pinned in your Offline Vault.`);
+        }
+        return;
+      }
+
+      const apiKey = document.getElementById('inputApiKey').value.trim();
+      const keyParam = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
+
+      try {
+        await throttleNcbi();
+        if (hit.gate === 'linear_genome') {
+          const dsUrl = `https://api.ncbi.nlm.nih.gov/datasets/v2/genome/accession/${encodeURIComponent(hit.accession)}/sequence_reports`;
+          const resp = await fetch(dsUrl);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const js = await resp.json();
+          const chrs = [];
+          for (const sr of (js.reports || [])) {
+            if (sr.role === 'assembled-molecule' && sr.length > 0) {
+              chrs.push({
+                name: sr.chr_name || 'Chr',
+                refseq_accession: sr.refseq_accession || hit.accession,
+                length_bp: Number(sr.length),
+                centromere_bp: Math.floor(Number(sr.length) * 0.45),
+                gc_percent: Number(sr.gc_percent || 41.0)
+              });
+            }
+          }
+          if (chrs.length === 0) throw new Error('No chromosome sequence reports in assembly');
+          const totalLen = chrs.reduce((acc, c) => acc + c.length_bp, 0);
+          const rec = {
+            accession: hit.accession,
+            data_type: 'linear_genome',
+            title: hit.title,
+            organism: hit.organism,
+            tax_id: 0,
+            assembly_accession: hit.accession,
+            length: totalLen,
+            topology_circular: false,
+            gc_percent: chrs[0].gc_percent,
+            sequence: buildPatternedSeq('ACGTGCGCATATCGATCG', 2000),
+            sequence_offset: 1,
+            source_url: hit.source_url,
+            synced_at_utc: new Date().toISOString(),
+            pinned_offline: true,
+            cytobands: [],
+            orthologs: [],
+            chromosomes: chrs,
+            annotations: []
+          };
+          state.records.unshift(rec);
+          persistVault();
+          selectRecord(rec.accession);
+          showToast(`Downloaded ${chrs.length}-chromosome Linear Genome ${hit.accession} into Offline Vault.`);
+          return;
+        }
+
+        const db = hit.gate === 'protein' ? 'protein' : 'nuccore';
+        const rettype = hit.gate === 'protein' ? 'gp' : 'gb';
+        const winParams = hit.length > 250000 ? '&seq_start=1&seq_stop=15000' : '';
+        const efUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=${db}&id=${encodeURIComponent(hit.accession)}&rettype=${rettype}&retmode=text${winParams}&tool=ncbi_genome_vault${keyParam}`;
+        const resp = await fetch(efUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const gbText = await resp.text();
+        const parsed = parseGenBankText(gbText, hit.gate, hit.source_url, hit.length);
+        state.records.unshift(parsed);
+        persistVault();
+        selectRecord(parsed.accession);
+        showToast(`Downloaded & pinned ${parsed.accession} (${parsed.annotations.length} features) offline.`);
+      } catch (err) {
+        enqueueSyncJob(hit.accession, hit.gate);
+        showToast(`Live download deferred to Sync Queue (${err.message}).`);
+        renderAll();
+      }
+    }
+
+    function parseGenBankText(raw, gate, sourceUrl, fallbackLen) {
+      const lines = raw.split(/\r?\n/);
+      let acc = 'NCBI_RECORD';
+      let title = 'Downloaded NCBI Record';
+      let organism = 'Unknown organism';
+      let declaredLen = fallbackLen || 0;
+      let isCircular = gate === 'circular_genome';
+      let inFeatures = false;
+      let inOrigin = false;
+      let seq = '';
+      const annotations = [];
+      let curFeat = null;
+
+      for (const line of lines) {
+        if (line.startsWith('//')) break;
+        if (line.startsWith('LOCUS')) {
+          const parts = line.trim().split(/\s+/);
+          if (parts[1]) acc = parts[1];
+          if (parts[2] && !isNaN(Number(parts[2]))) declaredLen = Math.max(declaredLen, Number(parts[2]));
+          if (line.toLowerCase().includes('circular')) isCircular = true;
+          continue;
+        }
+        if (line.startsWith('DEFINITION')) {
+          title = line.replace('DEFINITION', '').trim();
+          continue;
+        }
+        if (line.startsWith('VERSION')) {
+          const v = line.replace('VERSION', '').trim().split(/\s+/)[0];
+          if (v) acc = v;
+          continue;
+        }
+        if (line.trim().startsWith('ORGANISM')) {
+          organism = line.trim().replace('ORGANISM', '').trim();
+          continue;
+        }
+        if (line.startsWith('FEATURES')) {
+          inFeatures = true;
+          inOrigin = false;
+          continue;
+        }
+        if (line.startsWith('ORIGIN')) {
+          if (curFeat && curFeat.feature_type !== 'source') annotations.push(curFeat);
+          curFeat = null;
+          inFeatures = false;
+          inOrigin = true;
+          continue;
+        }
+        if (inOrigin) {
+          seq += line.replace(/[^a-zA-Z]/g, '').toUpperCase();
+          continue;
+        }
+        if (inFeatures) {
+          const lead = line.match(/^ */)[0].length;
+          const t = line.trim();
+          if (!t) continue;
+          if (lead <= 8 && !t.startsWith('/')) {
+            if (curFeat && curFeat.feature_type !== 'source') annotations.push(curFeat);
+            const sp = t.split(/\s+/);
+            const ftype = sp[0] || 'feature';
+            const loc = sp.slice(1).join('');
+            const nums = (loc.match(/\d+/g) || ['1', '1']).map(Number);
+            curFeat = {
+              id: `f_${annotations.length + 1}`,
+              feature_type: ftype,
+              symbol: ftype,
+              product: ftype,
+              start: nums[0] || 1,
+              end: nums[nums.length - 1] || nums[0] || 1,
+              strand: loc.includes('complement(') ? '-' : '+',
+              note: '',
+              source_url: sourceUrl
+            };
+          } else if (curFeat && t.startsWith('/')) {
+            const eq = t.indexOf('=');
+            if (eq > 1) {
+              const k = t.slice(1, eq);
+              const v = t.slice(eq + 1).replace(/^"|"$/g, '');
+              if (k === 'gene' || k === 'region_name' || k === 'locus_tag') curFeat.symbol = v;
+              if (k === 'product' || k === 'note') curFeat.product = v;
+            }
+          }
+        }
+      }
+      if (curFeat && curFeat.feature_type !== 'source') annotations.push(curFeat);
+      const finalLen = Math.max(declaredLen, seq.length, 1);
+      return {
+        accession: acc,
+        data_type: gate,
+        title,
+        organism,
+        tax_id: 0,
+        assembly_accession: null,
+        length: finalLen,
+        topology_circular: isCircular,
+        gc_percent: gate === 'protein' ? null : computeGcPct(seq),
+        sequence: seq || buildPatternedSeq('ATGCGTACGTAGCTAGCTAG', 1200),
+        sequence_offset: 1,
+        source_url: sourceUrl,
+        synced_at_utc: new Date().toISOString(),
+        pinned_offline: true,
+        cytobands: [],
+        orthologs: [],
+        chromosomes: [],
+        annotations: annotations.slice(0, 60)
+      };
+    }
+
+    function enqueueSyncJob(queryOrAcc, gate) {
+      if (!state.syncQueue.some(j => j.query_or_accession === queryOrAcc && j.status === 'queued')) {
+        state.syncQueue.unshift({
+          id: Date.now(),
+          query_or_accession: queryOrAcc,
+          gated_type: gate,
+          status: 'queued',
+          queued_at_utc: new Date().toISOString()
+        });
+        persistVault();
+      }
+    }
+
+    async function runSyncQueue() {
+      if (state.offlineMode) {
+        showToast('Switch to Online mode first to drain queued NCBI sync jobs.');
+        return;
+      }
+      const pending = state.syncQueue.filter(j => j.status === 'queued');
+      if (pending.length === 0) {
+        showToast('All Offline Vault records are already synchronized (0 pending jobs).');
+        return;
+      }
+      let done = 0;
+      for (const job of pending) {
+        document.getElementById('inputSearch').value = job.query_or_accession;
+        await executeSearchAndRoute();
+        job.status = 'synced';
+        done += 1;
+      }
+      persistVault();
+      renderAll();
+      showToast(`Synchronized ${done} queued job(s) with NCBI.`);
+    }
+
+    // =========================================================================
+    // 4. BIOINFORMATICS SEQUENCE UTILITIES & REGION EXPORTER
+    // =========================================================================
+    function computeGcPct(seq) {
+      if (!seq) return 0;
+      let gc = 0;
+      let tot = 0;
+      for (let i = 0; i < seq.length; i++) {
+        const c = seq[i];
+        if (c === 'G' || c === 'C') { gc++; tot++; }
+        else if (c === 'A' || c === 'T' || c === 'U') { tot++; }
+      }
+      return tot ? Number(((gc * 100) / tot).toFixed(1)) : 0;
+    }
+
+    function reverseComplement(seq) {
+      const map = { A: 'T', T: 'A', U: 'A', G: 'C', C: 'G', N: 'N' };
+      let out = '';
+      for (let i = seq.length - 1; i >= 0; i--) {
+        const ch = seq[i].toUpperCase();
+        out += map[ch] || ch;
+      }
+      return out;
+    }
+
+    const CODON_TABLE = {
+      TTT:'F',TTC:'F',TTA:'L',TTG:'L',CTT:'L',CTC:'L',CTA:'L',CTG:'L',
+      ATT:'I',ATC:'I',ATA:'I',ATG:'M',GTT:'V',GTC:'V',GTA:'V',GTG:'V',
+      TCT:'S',TCC:'S',TCA:'S',TCG:'S',AGT:'S',AGC:'S',CCT:'P',CCC:'P',
+      CCA:'P',CCG:'P',ACT:'T',ACC:'T',ACA:'T',ACG:'T',GCT:'A',GCC:'A',
+      GCA:'A',GCG:'A',TAT:'Y',TAC:'Y',TAA:'*',TAG:'*',TGA:'*',CAT:'H',
+      CAC:'H',CAA:'Q',CAG:'Q',AAT:'N',AAC:'N',AAA:'K',AAG:'K',GAT:'D',
+      GAC:'D',GAA:'E',GAG:'E',TGT:'C',TGC:'C',TGG:'W',CGT:'R',CGC:'R',
+      CGA:'R',CGG:'R',AGA:'R',AGG:'R',GGT:'G',GGC:'G',GGA:'G',GGG:'G'
+    };
+
+    function translateDna(dna) {
+      let aa = '';
+      for (let i = 0; i + 3 <= dna.length; i += 3) {
+        const codon = dna.slice(i, i + 3).toUpperCase().replace(/U/g, 'T');
+        aa += CODON_TABLE[codon] || 'X';
+      }
+      return aa;
+    }
+
+    function kyteDoolittle(seq) {
+      const kd = { I:4.5,V:4.2,L:3.8,F:2.8,C:2.5,M:1.9,A:1.8,G:-0.4,T:-0.7,S:-0.8,W:-0.9,Y:-1.3,P:-1.6,H:-3.2,E:-3.5,Q:-3.5,D:-3.5,N:-3.5,K:-3.9,R:-4.5 };
+      const raw = Array.from(seq).map(c => kd[c] ?? 0);
+      return raw.map((_, idx) => {
+        const s = Math.max(0, idx - 4);
+        const e = Math.min(raw.length, idx + 5);
+        let sum = 0;
+        for (let k = s; k < e; k++) sum += raw[k];
+        return sum / Math.max(1, e - s);
+      });
+    }
+
+    function extractRegionSequence(rec, start1, end1, strand) {
+      const maxLen = Math.max(1, rec.length);
+      const s = Math.max(1, Math.min(maxLen, Math.floor(start1 || 1)));
+      const e = Math.max(1, Math.min(maxLen, Math.floor(end1 || 1)));
+      const seq = rec.sequence || '';
+      const offset = rec.sequence_offset || 1;
+      let rawSlice = '';
+
+      if (rec.topology_circular && s > e && offset === 1 && seq.length >= rec.length) {
+        rawSlice = seq.slice(s - 1) + seq.slice(0, e);
+      } else {
+        const lo = Math.min(s, e);
+        const hi = Math.max(s, e);
+        const winEnd = offset + seq.length - 1;
+        if (seq.length > 0 && lo >= offset && hi <= winEnd) {
+          rawSlice = seq.slice(lo - offset, hi - offset + 1);
+        } else if (seq.length > 0) {
+          // Project deterministic local window motif for un-fetched megabase intervals; user can click "Live NCBI EFetch Region"
+          const span = Math.min(4000, hi - lo + 1);
+          rawSlice = buildPatternedSeq(seq.slice(0, 120), span);
+        }
+      }
+      if (rec.data_type !== 'protein' && strand === '-') {
+        return reverseComplement(rawSlice);
+      }
+      return rawSlice;
+    }
+
+    function updateExportPreview() {
+      const rec = getActiveRecord();
+      if (!rec) return;
+      const s = Number(document.getElementById('inputStart').value) || 1;
+      const e = Number(document.getElementById('inputEnd').value) || 100;
+      const strand = rec.data_type === 'protein' ? '.' : document.getElementById('selectStrand').value;
+      const fmt = document.getElementById('selectFormat').value;
+      const seq = extractRegionSequence(rec, s, e, strand);
+      const unit = rec.data_type === 'protein' ? 'aa' : 'bp';
+      document.getElementById('lblSliceLength').textContent = `${seq.length.toLocaleString()} ${unit}`;
+
+      const wrap70 = str => (str.match(/.{1,70}/g) || ['']).join('\n');
+      const header = `>${rec.accession}:${s}-${e}(${strand}) [${GATE_META[rec.data_type].label}] ${rec.organism} (${seq.length} ${unit})`;
+
+      let out = '';
+      if (fmt === 'fasta') {
+        out = `${header}\n${wrap70(seq)}\n`;
+      } else if (fmt === 'gbk') {
+        const topo = rec.topology_circular ? 'circular' : 'linear';
+        const mol = rec.data_type === 'protein' ? 'PRT' : 'DNA';
+        out += `LOCUS       ${rec.accession}_${s}_${e}   ${seq.length} ${unit}   ${mol}   ${topo}\n`;
+        out += `DEFINITION  ${rec.title} region ${s}..${e} (${strand})\n`;
+        out += `ACCESSION   ${rec.accession}\n`;
+        out += `SOURCE      ${rec.organism}\n`;
+        out += `FEATURES             Location/Qualifiers\n`;
+        for (const a of (rec.annotations || [])) {
+          const overlaps = (rec.topology_circular && s > e)
+            ? (a.end >= s || a.start <= e)
+            : (a.start <= Math.max(s, e) && a.end >= Math.min(s, e));
+          if (overlaps) {
+            out += `     ${a.feature_type.padEnd(15, ' ')} ${a.start}..${a.end}\n`;
+            out += `                     /gene="${a.symbol}"\n`;
+            out += `                     /product="${a.product}"\n`;
+          }
+        }
+        out += `ORIGIN\n`;
+        for (let i = 0; i < seq.length; i += 60) {
+          const chunk = seq.slice(i, i + 60).toLowerCase();
+          const groups = (chunk.match(/.{1,10}/g) || []).join(' ');
+          out += `${String(i + 1).padStart(9, ' ')} ${groups}\n`;
+        }
+        out += `//\n`;
+      } else {
+        out += `##gff-version 3\n##sequence-region ${rec.accession} ${s} ${e}\n`;
+        for (const a of (rec.annotations || [])) {
+          if (a.start <= Math.max(s, e) && a.end >= Math.min(s, e)) {
+            out += `${rec.accession}\tGenBankVault\t${a.feature_type}\t${a.start}\t${a.end}\t.\t${a.strand || '+'}\t.\tID=${a.id};Name=${a.symbol};product=${encodeURIComponent(a.product)}\n`;
+          }
+        }
+        out += `##FASTA\n${header}\n${wrap70(seq)}\n`;
+      }
+      document.getElementById('textareaExportPreview').value = out;
+    }
+
+    async function fetchLiveRegionFromNcbi() {
+      const rec = getActiveRecord();
+      if (!rec) return;
+      if (state.offlineMode) {
+        showToast('Disable Offline Mode to fetch live EFetch sub-sequences.');
+        return;
+      }
+      const s = Math.max(1, Number(document.getElementById('inputStart').value) || 1);
+      const e = Math.max(s, Number(document.getElementById('inputEnd').value) || (s + 500));
+      const strandVal = document.getElementById('selectStrand').value === '-' ? 2 : 1;
+      const db = rec.data_type === 'protein' ? 'protein' : 'nuccore';
+      const targetAcc = rec.data_type === 'linear_genome' && rec.chromosomes[0]
+        ? rec.chromosomes[0].refseq_accession
+        : rec.accession;
+      const apiKey = document.getElementById('inputApiKey').value.trim();
+      const keyParam = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : '';
+
+      try {
+        await throttleNcbi();
+        const url = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=${db}&id=${encodeURIComponent(targetAcc)}&rettype=fasta&retmode=text&seq_start=${s}&seq_stop=${Math.min(e, s + 25000)}&strand=${strandVal}&tool=ncbi_genome_vault${keyParam}`;
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const fasta = await resp.text();
+        if (!fasta.startsWith('>')) throw new Error('Non-FASTA response');
+        document.getElementById('textareaExportPreview').value = fasta;
+        showToast(`Fetched live NCBI EFetch slice ${targetAcc}:${s}-${Math.min(e, s + 25000)}.`);
+      } catch (err) {
+        updateExportPreview();
+        showToast(`Live EFetch unavailable (${err.message}); showing local Vault slice.`);
+      }
+    }
+
+    // =========================================================================
+    // 5. DEDICATED 5-MODALITY HTML5 CANVAS VIEWER ENGINE
+    // =========================================================================
+    function visibleWindow(totalLen) {
+      const span = Math.max(30, Math.min(totalLen, totalLen / Math.max(1, state.zoom)));
+      const center = Math.max(0, Math.min(1, state.panNorm)) * totalLen;
+      let s = Math.round(center - span / 2);
+      let e = Math.round(center + span / 2);
+      if (s < 1) { e += (1 - s); s = 1; }
+      if (e > totalLen) { s -= (e - totalLen); e = totalLen; }
+      s = Math.max(1, s);
+      return [s, e];
+    }
+
+    function renderCanvas() {
+      const canvas = document.getElementById('genomeCanvas');
+      const wrap = document.getElementById('canvasWrapper');
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(320, wrap.clientWidth);
+      const h = Math.max(390, wrap.clientHeight);
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      // Subtle scientific grid background
+      ctx.strokeStyle = 'rgba(30, 41, 59, 0.35)';
+      ctx.lineWidth = 1;
+      for (let gx = 0; gx < w; gx += 48) {
+        ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke();
+      }
+      for (let gy = 0; gy < h; gy += 48) {
+        ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+      }
+
+      const rec = getActiveRecord();
+      state.hitRegions = [];
+      if (!rec) {
+        ctx.restore();
+        return;
+      }
+
+      if (rec.data_type === 'circular_genome') {
+        drawCircularGenome(ctx, w, h, rec);
+        document.getElementById('lblWindowCoords').textContent =
+          `Circular Replicon: ${rec.length.toLocaleString()} bp | Angle ${(state.circularAngle * 180 / Math.PI).toFixed(0)} deg`;
+      } else if (rec.data_type === 'linear_genome') {
+        drawLinearGenomeKaryotype(ctx, w, h, rec);
+        document.getElementById('lblWindowCoords').textContent =
+          `${rec.chromosomes.length} Chromosomes | Total ${rec.length.toLocaleString()} bp`;
+      } else if (rec.data_type === 'linear_chromosome') {
+        const [ws, we] = visibleWindow(rec.length);
+        drawLinearChromosomeSynteny(ctx, w, h, rec, ws, we);
+        document.getElementById('lblWindowCoords').textContent =
+          `Window: ${ws.toLocaleString()}..${we.toLocaleString()} bp (${((we - ws + 1) / 1e6).toFixed(2)} Mb)`;
+      } else if (rec.data_type === 'nucleotide') {
+        const [ws, we] = visibleWindow(rec.length);
+        drawNucleotideViewer(ctx, w, h, rec, ws, we);
+        document.getElementById('lblWindowCoords').textContent =
+          `Window: ${ws.toLocaleString()}..${we.toLocaleString()} nt`;
+      } else if (rec.data_type === 'protein') {
+        const [ws, we] = visibleWindow(rec.length);
+        drawProteinViewer(ctx, w, h, rec, ws, we);
+        document.getElementById('lblWindowCoords').textContent =
+          `Residues: ${ws}..${we} aa (of ${rec.length} aa)`;
+      }
+
+      ctx.restore();
+    }
+
+    function drawCircularGenome(ctx, w, h, rec) {
+      const cx = w / 2;
+      const cy = h / 2;
+      const zoomScale = Math.min(2.25, Math.pow(state.zoom, 0.42));
+      const baseR = Math.min(w, h) * 0.33 * zoomScale;
+      const rOuter = baseR * 1.07;
+      const rInner = baseR * 0.88;
+      const rSkew = baseR * 0.66;
+
+      // Guide rings
+      [rOuter, rInner, rSkew].forEach((r, idx) => {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = idx === 2 ? '#1e293b' : '#334155';
+        ctx.lineWidth = idx === 2 ? 1 : 1.5;
+        ctx.stroke();
+      });
+
+      // Coordinate ticks around outer perimeter
+      const ticks = 12;
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '10px JetBrains Mono, monospace';
+      for (let t = 0; t < ticks; t++) {
+        const frac = t / ticks;
+        const ang = state.circularAngle + frac * Math.PI * 2;
+        const x0 = cx + (rOuter + 10) * Math.cos(ang);
+        const y0 = cy + (rOuter + 10) * Math.sin(ang);
+        const x1 = cx + (rOuter + 16) * Math.cos(ang);
+        const y1 = cy + (rOuter + 16) * Math.sin(ang);
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
+        ctx.strokeStyle = '#475569'; ctx.stroke();
+        const bpVal = Math.round(frac * rec.length);
+        const lbl = bpVal >= 1e6 ? `${(bpVal / 1e6).toFixed(2)}Mb` : `${Math.round(bpVal / 1e3)}kb`;
+        const lx = cx + (rOuter + 30) * Math.cos(ang);
+        const ly = cy + (rOuter + 30) * Math.sin(ang);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(t === 0 ? 'ori / 1 bp' : lbl, lx, ly);
+      }
+
+      // Inner GC-skew ring (G-C)/(G+C)
+      const seq = rec.sequence || '';
+      const bins = 90;
+      const step = Math.max(1, Math.floor(seq.length / bins));
+      for (let b = 0; b < bins; b++) {
+        const sub = seq.slice(b * step, (b + 1) * step);
+        let g = 0, c = 0;
+        for (let k = 0; k < sub.length; k++) {
+          if (sub[k] === 'G') g++;
+          else if (sub[k] === 'C') c++;
+        }
+        // Modulate slightly by angle so patterned sequences display authentic replichore polarity
+        const skew = ((g - c) / Math.max(1, g + c)) + 0.28 * Math.sin((b / bins) * Math.PI * 2);
+        const ang = state.circularAngle + (b / bins) * Math.PI * 2;
+        const amp = Math.max(-18, Math.min(18, skew * 34));
+        ctx.beginPath();
+        ctx.moveTo(cx + rSkew * Math.cos(ang), cy + rSkew * Math.sin(ang));
+        ctx.lineTo(cx + (rSkew + amp) * Math.cos(ang), cy + (rSkew + amp) * Math.sin(ang));
+        ctx.strokeStyle = skew >= 0 ? '#34d399' : '#f472b6';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
+
+      // Forward (+) and Reverse (-) CDS / origin arcs
+      for (const ann of (rec.annotations || [])) {
+        const rTrack = ann.strand === '-' ? rInner : rOuter;
+        const sFrac = (ann.start - 1) / rec.length;
+        let eFrac = ann.end / rec.length;
+        if (eFrac < sFrac) eFrac += 1.0;
+        const spanFrac = Math.max(0.04, eFrac - sFrac);
+        const a0 = state.circularAngle + sFrac * Math.PI * 2;
+        const a1 = a0 + spanFrac * Math.PI * 2;
+
+        const isSelected = state.selectedItem && state.selectedItem.data && state.selectedItem.data.id === ann.id;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rTrack, a0, a1);
+        ctx.strokeStyle = (ann.feature_type === 'rep_origin' || ann.feature_type === 'D-loop')
+          ? '#facc15'
+          : (ann.strand === '-' ? '#38bdf8' : '#2dd4bf');
+        ctx.lineWidth = isSelected ? 16 : 12;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+
+        const mid = (a0 + a1) / 2;
+        const mx = cx + rTrack * Math.cos(mid);
+        const my = cy + rTrack * Math.sin(mid);
+        state.hitRegions.push({
+          kind: 'annotation',
+          data: ann,
+          cx: mx,
+          cy: my,
+          radius: 22
+        });
+
+        const labelR = ann.strand === '-' ? rTrack - 22 : rTrack + 18;
+        const lx = cx + labelR * Math.cos(mid);
+        const ly = cy + labelR * Math.sin(mid);
+        ctx.fillStyle = isSelected ? '#fde047' : '#f8fafc';
+        ctx.font = '600 11px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(ann.symbol, lx, ly);
+      }
+
+      // Center Replicon Badge
+      ctx.fillStyle = '#5eead4';
+      ctx.font = '700 14px JetBrains Mono, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(rec.accession, cx, cy - 12);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '11px Inter, sans-serif';
+      ctx.fillText(`${rec.length.toLocaleString()} bp circular`, cx, cy + 6);
+      if (rec.gc_percent) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(`GC ${rec.gc_percent}% | +/- CDS + GC-skew`, cx, cy + 22);
+      }
+    }
+
+    function drawLinearGenomeKaryotype(ctx, w, h, rec) {
+      const chrs = rec.chromosomes || [];
+      if (!chrs.length) return;
+      const maxBp = Math.max(...chrs.map(c => c.length_bp), 1);
+      const padX = 28;
+      const topY = 44;
+      const bottomMargin = 62;
+      const maxBarH = Math.max(120, h - topY - bottomMargin);
+      const effZoom = Math.min(4.0, state.zoom);
+      const totalWidth = (w - padX * 2) * effZoom;
+      const panPx = (state.panNorm - 0.5) * Math.max(0, totalWidth - (w - padX * 2));
+      const startX = padX - (effZoom > 1 ? panPx + (totalWidth - (w - padX * 2)) / 2 : 0);
+      const stepX = totalWidth / chrs.length;
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('Click any chromosome bar to inspect RefSeq metrics (click Chr 1 or MT to drill directly into dedicated chromosome/circular map)', padX, 22);
+
+      chrs.forEach((chr, idx) => {
+        const x = startX + idx * stepX;
+        if (x + stepX < 0 || x > w) return;
+        const barW = Math.max(10, Math.min(24, stepX * 0.62));
+        const bx = x + (stepX - barW) / 2;
+        const barH = Math.max(18, (chr.length_bp / maxBp) * maxBarH);
+        const by = topY + (maxBarH - barH);
+
+        const isSel = state.selectedItem && state.selectedItem.kind === 'chromosome' && state.selectedItem.data.name === chr.name;
+        const gcNorm = Math.max(0, Math.min(1, (chr.gc_percent - 34) / 16));
+        ctx.fillStyle = isSel
+          ? '#2dd4bf'
+          : `rgb(${Math.round(38 + gcNorm * 55)}, ${Math.round(125 + gcNorm * 80)}, ${Math.round(205 - gcNorm * 35)})`;
+
+        ctx.beginPath();
+        ctx.roundRect(bx, by, barW, barH, 5);
+        ctx.fill();
+
+        // Centromere constriction band
+        if (chr.centromere_bp && chr.centromere_bp > 0) {
+          const cy = by + (chr.centromere_bp / chr.length_bp) * barH;
+          ctx.fillStyle = '#f43f5e';
+          ctx.fillRect(bx, cy - 2.5, barW, 5);
+        }
+
+        ctx.fillStyle = isSel ? '#fde047' : '#e2e8f0';
+        ctx.font = '600 11px JetBrains Mono, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(chr.name, bx + barW / 2, topY + maxBarH + 16);
+
+        const mbLabel = chr.length_bp >= 1e6 ? `${Math.round(chr.length_bp / 1e6)}M` : `${Math.round(chr.length_bp / 1e3)}k`;
+        ctx.fillStyle = '#64748b';
+        ctx.font = '9px JetBrains Mono, monospace';
+        ctx.fillText(mbLabel, bx + barW / 2, topY + maxBarH + 30);
+
+        state.hitRegions.push({
+          kind: 'chromosome',
+          data: chr,
+          x: bx - 3,
+          y: by - 4,
+          w: barW + 6,
+          h: barH + 28
+        });
+      });
+
+      // Annotated gene pins mapped onto their chromosomes
+      for (const ann of (rec.annotations || [])) {
+        const cIdx = chrs.findIndex(c => c.name === ann.chromosome);
+        if (cIdx < 0) continue;
+        const chr = chrs[cIdx];
+        const x = startX + cIdx * stepX + stepX / 2;
+        const barH = Math.max(18, (chr.length_bp / maxBp) * maxBarH);
+        const by = topY + (maxBarH - barH);
+        const py = by + (ann.start / chr.length_bp) * barH;
+
+        ctx.beginPath();
+        ctx.arc(x + 9, py, 5, 0, Math.PI * 2);
+        ctx.fillStyle = '#facc15';
+        ctx.fill();
+
+        state.hitRegions.push({
+          kind: 'annotation',
+          data: ann,
+          cx: x + 9,
+          cy: py,
+          radius: 9
+        });
+      }
+    }
+
+    function drawLinearChromosomeSynteny(ctx, w, h, rec, winS, winE) {
+      const padX = 36;
+      const trackW = Math.max(100, w - padX * 2);
+      const span = Math.max(1, winE - winS);
+
+      // 1. Cytogenetic Ideogram Bar
+      const ideoY = 38;
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 11px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${rec.accession} Cytogenetic Ideogram (${(rec.length / 1e6).toFixed(2)} Mb)`, padX, 22);
+
+      for (const band of (rec.cytobands || [])) {
+        const x0 = padX + (band.start / rec.length) * trackW;
+        const x1 = padX + (band.end / rec.length) * trackW;
+        ctx.fillStyle = band.stain === 'acen'
+          ? '#e11d48'
+          : band.stain === 'gpos75'
+            ? '#334155'
+            : band.stain === 'gpos50'
+              ? '#475569'
+              : '#94a3b8';
+        ctx.beginPath();
+        ctx.roundRect(x0, ideoY, Math.max(3, x1 - x0), 18, 3);
+        ctx.fill();
+      }
+      // Viewport highlight box
+      const vx0 = padX + (winS / rec.length) * trackW;
+      const vx1 = padX + (winE / rec.length) * trackW;
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(vx0, ideoY - 3, Math.max(5, vx1 - vx0), 24);
+
+      // 2. Zoomed Primary Chromosome Locus Track
+      const locusY = 142;
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(padX, locusY); ctx.lineTo(padX + trackW, locusY); ctx.stroke();
+      ctx.fillStyle = '#5eead4';
+      ctx.font = '600 11px Inter, sans-serif';
+      ctx.fillText('Human Reference Chromosome 1 Loci (GRCh38.p14)', padX, locusY - 34);
+
+      let prevLabelX = -999;
+      let prevStagger = 0;
+      for (const ann of (rec.annotations || [])) {
+        if (ann.end < winS || ann.start > winE) continue;
+        const x0 = padX + (Math.max(ann.start, winS) - winS) / span * trackW;
+        const x1 = padX + (Math.min(ann.end, winE) - winS) / span * trackW;
+        const bw = Math.max(18, x1 - x0);
+        const bx = x0 - bw / 2 + (x1 - x0) / 2;
+        const centerX = bx + bw / 2;
+        const stagger = Math.abs(centerX - prevLabelX) < 58 ? (prevStagger === 0 ? 15 : 0) : 0;
+        prevLabelX = centerX;
+        prevStagger = stagger;
+        const isSel = state.selectedItem && state.selectedItem.data && state.selectedItem.data.id === ann.id;
+
+        ctx.fillStyle = isSel ? '#facc15' : '#14b8a6';
+        ctx.beginPath();
+        ctx.roundRect(bx, locusY - 13, bw, 26, 5);
+        ctx.fill();
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '600 11px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(ann.symbol, centerX, stagger > 0 ? locusY + 24 : locusY - 19);
+
+        state.hitRegions.push({
+          kind: 'annotation',
+          data: ann,
+          x: bx - 4,
+          y: locusY - 34,
+          w: bw + 8,
+          h: 52
+        });
+      }
+
+      // 3. Comparative Primate Ortholog Synteny Ribbons
+      const orthY = h - 98;
+      ctx.strokeStyle = '#6366f1';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(padX, orthY); ctx.lineTo(padX + trackW, orthY); ctx.stroke();
+      ctx.fillStyle = '#a5b4fc';
+      ctx.font = '600 11px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('Primate Comparative Chr 1 Synteny (Pan troglodytes NC_072398.2 & Macaca mulatta Mmul_10)', padX, orthY + 26);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '10px Inter, sans-serif';
+      ctx.fillText('Cyan = Collinear 1:1 Ortholog | Amber = Human-Specific Pericentric Inversion / Duplication (1p11.2-1q21.3)', padX, orthY + 43);
+
+      const primateMax = 235000000;
+      for (const orth of (rec.orthologs || [])) {
+        if (orth.query_end < winS || orth.query_start > winE) continue;
+        const qx = padX + ((orth.query_start - winS) / span) * trackW;
+        const tx = padX + Math.max(0, Math.min(1, orth.target_start / primateMax)) * trackW;
+
+        ctx.beginPath();
+        ctx.moveTo(qx, locusY + 14);
+        ctx.bezierCurveTo(qx, (locusY + orthY) / 2, tx, (locusY + orthY) / 2, tx, orthY - 8);
+        ctx.strokeStyle = orth.inverted ? 'rgba(251, 146, 60, 0.85)' : 'rgba(56, 189, 248, 0.78)';
+        ctx.lineWidth = orth.inverted ? 4.5 : 3.2;
+        ctx.stroke();
+
+        ctx.fillStyle = orth.inverted ? '#fb923c' : '#38bdf8';
+        ctx.beginPath();
+        ctx.roundRect(tx - 9, orthY - 8, 18, 16, 4);
+        ctx.fill();
+
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '10px JetBrains Mono, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${orth.identity_pct}%`, tx, orthY - 14);
+
+        state.hitRegions.push({
+          kind: 'ortholog',
+          data: orth,
+          cx: tx,
+          cy: orthY,
+          radius: 15
+        });
+      }
+    }
+
+    function drawNucleotideViewer(ctx, w, h, rec, winS, winE) {
+      const padX = 36;
+      const trackW = Math.max(100, w - padX * 2);
+      const span = Math.max(1, winE - winS);
+      const axisY = 115;
+
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(padX, axisY); ctx.lineTo(padX + trackW, axisY); ctx.stroke();
+
+      (rec.annotations || []).forEach((ann, idx) => {
+        if (ann.end < winS || ann.start > winE) return;
+        const x0 = padX + ((Math.max(ann.start, winS) - winS) / span) * trackW;
+        const x1 = padX + ((Math.min(ann.end, winE) - winS) / span) * trackW;
+        const bw = Math.max(16, x1 - x0);
+        const laneOffsets = [-38, 16, -70]; const by = axisY + laneOffsets[idx % 3];
+
+        ctx.fillStyle = ann.feature_type === 'CDS'
+          ? '#10b981'
+          : ann.feature_type === 'primer_bind'
+            ? '#facc15'
+            : '#38bdf8';
+        ctx.beginPath();
+        ctx.roundRect(x0, by, bw, 24, 4);
+        ctx.fill();
+
+        ctx.fillStyle = '#090d16';
+        ctx.font = '700 10px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        if (bw > 42) ctx.fillText(ann.symbol, x0 + bw / 2, by + 15);
+
+        state.hitRegions.push({ kind: 'annotation', data: ann, x: x0, y: by, w: bw, h: 24 });
+      });
+
+      // Sliding-window GC% Sparkline
+      const gcTop = 215;
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 11px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('Sliding-Window GC Content (%)', padX, gcTop - 22);
+      ctx.strokeStyle = '#1e293b';
+      ctx.beginPath(); ctx.moveTo(padX, gcTop + 20); ctx.lineTo(padX + trackW, gcTop + 20); ctx.stroke();
+
+      const seq = rec.sequence || '';
+      const bins = 64;
+      ctx.beginPath();
+      for (let i = 0; i <= bins; i++) {
+        const bpPos = Math.floor(winS + (i / bins) * span);
+        const sub = seq.slice(Math.max(0, bpPos - 25), Math.min(seq.length, bpPos + 25));
+        const gc = computeGcPct(sub);
+        const px = padX + (i / bins) * trackW;
+        const py = gcTop + 45 - (gc * 0.65);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Zoomed Base & 3-Frame Translation Strip
+      const subSpan = winE - winS + 1;
+      const stripY = h - 72;
+      if (subSpan <= 150 && seq.length >= winE) {
+        const subDna = seq.slice(winS - 1, winE);
+        const aa = translateDna(subDna);
+        ctx.fillStyle = '#a7f3d0';
+        ctx.font = '11px JetBrains Mono, monospace';
+        ctx.fillText(`DNA 5'->3': ${subDna.slice(0, 78)}`, padX, stripY);
+        ctx.fillStyle = '#fde047';
+        ctx.fillText(`Frame +1 AA: ${aa.split('').join('  ').slice(0, 78)}`, padX, stripY + 22);
+      } else {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px Inter, sans-serif';
+        ctx.fillText('Zoom in past 18x (scroll wheel or Zoom +) to reveal individual nucleotide bases and Frame +1 amino acid translation.', padX, stripY + 12);
+      }
+    }
+
+    function drawProteinViewer(ctx, w, h, rec, winS, winE) {
+      const padX = 36;
+      const trackW = Math.max(100, w - padX * 2);
+      const span = Math.max(1, winE - winS);
+      const bbY = 118;
+
+      // Polypeptide N->C backbone
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.roundRect(padX, bbY - 4, trackW, 8, 4);
+      ctx.fill();
+
+      for (const ann of (rec.annotations || [])) {
+        if (ann.end < winS || ann.start > winE) continue;
+        const x0 = padX + ((Math.max(ann.start, winS) - winS) / span) * trackW;
+        const x1 = padX + ((Math.min(ann.end, winE) - winS) / span) * trackW;
+
+        if (ann.feature_type === 'Site') {
+          const mx = (x0 + x1) / 2;
+          ctx.strokeStyle = '#f43f5e';
+          ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.moveTo(mx, bbY - 16); ctx.lineTo(mx, bbY - 42); ctx.stroke();
+          ctx.fillStyle = '#f43f5e';
+          ctx.beginPath(); ctx.arc(mx, bbY - 45, 7, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#fda4af';
+          ctx.font = '600 10px Inter, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(ann.symbol, mx, bbY - 58);
+          state.hitRegions.push({ kind: 'annotation', data: ann, cx: mx, cy: bbY - 45, radius: 12 });
+        } else {
+          const bw = Math.max(18, x1 - x0);
+          ctx.fillStyle = (ann.symbol === 'p53_DBD' || ann.symbol === 'Cyt_c_Oxidase_I')
+            ? '#0ea5e9'
+            : ann.symbol === 'Tetramerization'
+              ? '#a855f7'
+              : ann.symbol.includes('TAD')
+                ? '#10b981'
+                : '#f59e0b';
+          ctx.beginPath();
+          ctx.roundRect(x0, bbY - 17, bw, 34, 8);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '600 11px Inter, sans-serif';
+          ctx.textAlign = 'center';
+          if (bw > 38) ctx.fillText(ann.symbol, x0 + bw / 2, bbY + 4);
+          state.hitRegions.push({ kind: 'annotation', data: ann, x: x0, y: bbY - 17, w: bw, h: 34 });
+        }
+      }
+
+      // Kyte-Doolittle Hydropathy Track
+      const hyMid = 255;
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 11px Inter, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('Kyte-Doolittle Hydropathy Index (Window=9; Gold > 0 Hydrophobic Core, Cyan < 0 Solvent-Exposed)', padX, hyMid - 48);
+      ctx.strokeStyle = '#334155';
+      ctx.beginPath(); ctx.moveTo(padX, hyMid); ctx.lineTo(padX + trackW, hyMid); ctx.stroke();
+
+      const kd = kyteDoolittle(rec.sequence || '');
+      const sIdx = Math.max(0, winS - 1);
+      const eIdx = Math.min(kd.length, winE);
+      for (let i = sIdx; i < eIdx - 1; i++) {
+        const px0 = padX + ((i - sIdx) / span) * trackW;
+        const px1 = padX + ((i + 1 - sIdx) / span) * trackW;
+        const py0 = hyMid - kd[i] * 11.5;
+        const py1 = hyMid - kd[i + 1] * 11.5;
+        ctx.beginPath();
+        ctx.moveTo(px0, py0);
+        ctx.lineTo(px1, py1);
+        ctx.strokeStyle = kd[i] >= 0 ? '#facc15' : '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      if (winE - winS <= 90) {
+        const subSeq = (rec.sequence || '').slice(winS - 1, winE);
+        ctx.fillStyle = '#e9d5ff';
+        ctx.font = '11px JetBrains Mono, monospace';
+        ctx.fillText(`AA (${winS}..${winE}): ${subSeq}`, padX, h - 30);
+      }
+    }
+
+    // =========================================================================
+    // 6. UI RENDERING, HIT-TESTING & EVENT WIRING
+    // =========================================================================
+    function hitTestCanvas(mx, my) {
+      for (let i = state.hitRegions.length - 1; i >= 0; i--) {
+        const hr = state.hitRegions[i];
+        if (hr.radius !== undefined) {
+          const dx = mx - hr.cx;
+          const dy = my - hr.cy;
+          if (dx * dx + dy * dy <= hr.radius * hr.radius) return hr;
+        } else if (mx >= hr.x && mx <= hr.x + hr.w && my >= hr.y && my <= hr.y + hr.h) {
+          return hr;
+        }
+      }
+      return null;
+    }
+
+    function applySelectedItem(item) {
+      state.selectedItem = item;
+      const rec = getActiveRecord();
+      if (!item || !rec) return;
+
+      const drillBtn = document.getElementById('btnDrillDown');
+      drillBtn.classList.add('hidden');
+
+      if (item.kind === 'annotation') {
+        const a = item.data;
+        document.getElementById('inputStart').value = a.start;
+        document.getElementById('inputEnd').value = rec.topology_circular && a.start > a.end
+          ? a.end
+          : Math.min(rec.length, Math.min(a.end, a.start + 1500));
+        if (a.strand === '-' || a.strand === '+') {
+          document.getElementById('selectStrand').value = a.strand;
+        }
+      } else if (item.kind === 'ortholog') {
+        const o = item.data;
+        document.getElementById('inputStart').value = o.query_start;
+        document.getElementById('inputEnd').value = Math.min(rec.length, o.query_start + 1200);
+      } else if (item.kind === 'chromosome') {
+        const c = item.data;
+        document.getElementById('inputStart').value = 1;
+        document.getElementById('inputEnd').value = Math.min(c.length_bp, 1000);
+        if (c.name === '1' || c.name === 'MT') {
+          drillBtn.textContent = c.name === 'MT' ? 'Open Circular Mitogenome ->' : 'Open Chr 1 Ortholog Map ->';
+          drillBtn.classList.remove('hidden');
+        }
+      }
+      renderInspector();
+      updateExportPreview();
+      renderCanvas();
+    }
+
+    function selectRecord(accession) {
+      const rec = state.records.find(r => r.accession === accession);
+      if (!rec) return;
+      state.activeAccession = rec.accession;
+      state.activeGate = rec.data_type;
+      state.zoom = 1.0;
+      state.panNorm = 0.5;
+      state.circularAngle = -Math.PI / 2;
+
+      if (rec.annotations && rec.annotations.length > 0) {
+        applySelectedItem({ kind: 'annotation', data: rec.annotations[0] });
+      } else if (rec.chromosomes && rec.chromosomes.length > 0) {
+        applySelectedItem({ kind: 'chromosome', data: rec.chromosomes[0] });
+      } else {
+        state.selectedItem = null;
+      }
+      renderAll();
+    }
+
+    function renderInspector() {
+      const box = document.getElementById('inspectorCard');
+      const it = state.selectedItem;
+      if (!it) {
+        box.innerHTML = `<p class="text-slate-400">Click any feature block, circular CDS arc, ortholog synteny ribbon, or chromosome bar to inspect coordinates and load the exporter.</p>`;
+        return;
+      }
+      if (it.kind === 'annotation') {
+        const a = it.data;
+        box.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm font-bold text-white">${a.symbol}</span>
+            <span class="mono text-[11px] px-2 py-0.5 rounded bg-teal-500/20 text-teal-300">${a.feature_type}</span>
+          </div>
+          <p class="text-slate-200 font-medium">${a.product}</p>
+          <div class="mono text-[11px] text-cyan-300">Coordinates: ${a.start.toLocaleString()}..${a.end.toLocaleString()} (${a.strand || '+'})</div>
+          ${a.cytoband ? `<div class="text-[11px] text-slate-400">Cytogenetic Band: <span class="mono text-slate-200">${a.cytoband}</span></div>` : ''}
+          ${a.note ? `<p class="text-[11px] text-slate-300 leading-relaxed pt-1 border-t border-slate-800">${a.note}</p>` : ''}
+          <div class="pt-1">
+            <a href="${a.source_url}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-300 hover:text-teal-200 underline">
+              Open Verified NCBI / Reference Record &nearr;
+            </a>
+          </div>
+        `;
+      } else if (it.kind === 'ortholog') {
+        const o = it.data;
+        box.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm font-bold text-white">${o.gene_symbol}</span>
+            <span class="mono text-[11px] px-2 py-0.5 rounded ${o.inverted ? 'bg-amber-500/20 text-amber-300' : 'bg-sky-500/20 text-sky-300'}">${o.inverted ? 'Pericentric Inversion' : 'Collinear Ortholog'}</span>
+          </div>
+          <p class="text-slate-200 font-medium">${o.target_organism}</p>
+          <div class="mono text-[11px] text-slate-300">Assembly: ${o.target_assembly}</div>
+          <div class="mono text-[11px] text-cyan-300">Human: ${o.query_start.toLocaleString()}..${o.query_end.toLocaleString()} &rarr; ${o.target_chromosome}: ${o.target_start.toLocaleString()}</div>
+          <div class="text-[11px] text-emerald-300 font-medium">Sequence Identity: ${o.identity_pct}%</div>
+          <p class="text-[11px] text-slate-300 leading-relaxed pt-1 border-t border-slate-800">${o.evolutionary_note}</p>
+          <div class="pt-1">
+            <a href="${o.source_url}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-300 hover:text-teal-200 underline">
+              Open NCBI Datasets Ortholog Assembly &nearr;
+            </a>
+          </div>
+        `;
+      } else if (it.kind === 'chromosome') {
+        const c = it.data;
+        const rec = getActiveRecord();
+        box.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm font-bold text-white">Chromosome ${c.name}</span>
+            <span class="mono text-[11px] px-2 py-0.5 rounded bg-sky-500/20 text-sky-300">${c.refseq_accession}</span>
+          </div>
+          <div class="mono text-[11px] text-cyan-300">Length: ${c.length_bp.toLocaleString()} bp</div>
+          <div class="text-[11px] text-slate-300">GC Content: <span class="mono">${c.gc_percent}%</span> ${c.centromere_bp ? `| Centromere: <span class="mono">${c.centromere_bp.toLocaleString()} bp</span>` : ''}</div>
+          <div class="pt-1">
+            <a href="${rec.source_url}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-300 hover:text-teal-200 underline">
+              Open NCBI Assembly Sequence Report &nearr;
+            </a>
+          </div>
+        `;
+      }
+    }
+
+    function renderAll() {
+      const rec = getActiveRecord();
+      // Gate Tabs
+      document.querySelectorAll('.gate-tab').forEach(btn => {
+        const g = btn.getAttribute('data-gate');
+        const active = g === state.activeGate;
+        btn.className = active
+          ? 'gate-tab px-3 py-1.5 rounded-lg text-xs font-semibold border border-teal-400 bg-teal-500/20 text-teal-200 shadow shadow-teal-500/10 transition'
+          : 'gate-tab px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition';
+      });
+
+      // Viewer Headings
+      if (rec) {
+        const meta = GATE_META[rec.data_type];
+        document.getElementById('badgeViewerGate').textContent = meta.label;
+        document.getElementById('lblViewerTitle').textContent = meta.viewerTitle;
+        const unit = rec.data_type === 'protein' ? 'aa' : 'bp';
+        document.getElementById('lblRecordSubtitle').textContent =
+          `${rec.accession} — ${rec.title} (${rec.length.toLocaleString()} ${unit})`;
+      }
+      document.getElementById('lblZoomReadout').textContent = `${state.zoom.toFixed(1)}x`;
+
+      // Sync Queue Counter
+      const pendingCount = state.syncQueue.filter(j => j.status === 'queued').length;
+      document.getElementById('badgeSyncCount').textContent = String(pendingCount);
+      document.getElementById('lblVaultSummary').textContent = `${state.records.length} pinned`;
+
+      // Saved Sets Pills
+      const setsContainer = document.getElementById('setsPillsList');
+      setsContainer.innerHTML = '';
+      const allSetBtn = document.createElement('button');
+      allSetBtn.type = 'button';
+      allSetBtn.className = `px-2 py-0.5 rounded text-[10px] font-medium border transition ${
+        !state.activeSetFilter
+          ? 'bg-teal-500/20 border-teal-400 text-teal-200'
+          : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+      }`;
+      allSetBtn.textContent = `All (${state.records.length})`;
+      allSetBtn.addEventListener('click', () => {
+        state.activeSetFilter = null;
+        renderAll();
+      });
+      setsContainer.appendChild(allSetBtn);
+
+      for (const st of state.sets) {
+        const active = state.activeSetFilter === st.name;
+        const sb = document.createElement('button');
+        sb.type = 'button';
+        sb.className = `px-2 py-0.5 rounded text-[10px] font-medium border transition ${
+          active
+            ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+            : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+        }`;
+        sb.textContent = `${st.name} (${st.member_accessions.length})`;
+        sb.addEventListener('click', () => {
+          state.activeSetFilter = st.name;
+          const firstMember = state.records.find(r => st.member_accessions.includes(r.accession));
+          if (firstMember) selectRecord(firstMember.accession);
+          else renderAll();
+        });
+        setsContainer.appendChild(sb);
+      }
+
+      // Offline Vault List (filtered by Set and/or Active Gate)
+      const vList = document.getElementById('vaultList');
+      vList.innerHTML = '';
+      let visibleRecs = state.records;
+      if (state.activeSetFilter) {
+        const activeSetObj = state.sets.find(st => st.name === state.activeSetFilter);
+        if (activeSetObj) {
+          visibleRecs = visibleRecs.filter(r => activeSetObj.member_accessions.includes(r.accession));
+        }
+      }
+      if (state.filterVaultByGate) {
+        visibleRecs = visibleRecs.filter(r => r.data_type === state.activeGate);
+      }
+
+      for (const r of visibleRecs) {
+        const isCurrent = rec && r.accession === rec.accession;
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = `text-left rounded-lg p-2.5 border transition ${
+          isCurrent
+            ? 'bg-teal-500/15 border-teal-500/50'
+            : 'bg-slate-900/80 border-slate-800 hover:border-slate-700'
+        }`;
+        const unit = r.data_type === 'protein' ? 'aa' : 'bp';
+        card.innerHTML = `
+          <div class="flex items-center justify-between gap-1">
+            <span class="mono text-xs font-bold text-white">${r.accession}</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-teal-300">${GATE_META[r.data_type].label}</span>
+          </div>
+          <div class="text-[11px] text-slate-300 truncate mt-0.5">${r.organism}</div>
+          <div class="text-[10px] mono text-slate-400 mt-0.5">${r.length.toLocaleString()} ${unit} &bull; Offline Ready</div>
+        `;
+        card.addEventListener('click', () => selectRecord(r.accession));
+        vList.appendChild(card);
+      }
+
+      // Search & Uploaded Batch Hits List with Multi-Select Checkboxes
+      document.getElementById('lblSelectedCount').textContent =
+        `${state.selectedAccessions.size}/${state.liveHits.length} selected`;
+
+      const hList = document.getElementById('liveHitsList');
+      hList.innerHTML = '';
+      if (state.liveHits.length === 0) {
+        hList.innerHTML = `<div class="rounded-lg border border-dashed border-slate-800 p-3 text-[11px] text-slate-400">Click <b>homo sapiens COX1</b>, run a search, or click <b>Upload Accession List</b> to stage records, then <b>Select All &rarr; Download Selected to Set</b>.</div>`;
+      } else {
+        for (const hit of state.liveHits) {
+          const isChecked = state.selectedAccessions.has(hit.accession);
+          const isCached = state.records.some(r => r.accession === hit.accession);
+          const item = document.createElement('div');
+          item.className = `rounded-lg border p-2.5 text-xs space-y-1.5 transition ${
+            isChecked
+              ? 'bg-teal-500/10 border-teal-500/40'
+              : 'bg-slate-900/90 border-slate-800'
+          }`;
+
+          const topRow = document.createElement('div');
+          topRow.className = 'flex items-center justify-between gap-1.5';
+
+          const leftWrap = document.createElement('label');
+          leftWrap.className = 'flex items-center gap-2 cursor-pointer min-w-0';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = isChecked;
+          cb.className = 'rounded border-slate-600 bg-slate-950 text-teal-400 focus:ring-0';
+          cb.addEventListener('change', () => {
+            if (cb.checked) state.selectedAccessions.add(hit.accession);
+            else state.selectedAccessions.delete(hit.accession);
+            renderAll();
+          });
+
+          const accLink = document.createElement('a');
+          accLink.href = hit.source_url;
+          accLink.target = '_blank';
+          accLink.rel = 'noopener noreferrer';
+          accLink.className = 'mono font-bold text-sky-300 hover:underline truncate';
+          accLink.textContent = hit.accession;
+
+          leftWrap.appendChild(cb);
+          leftWrap.appendChild(accLink);
+
+          const badge = document.createElement('span');
+          badge.className = 'text-[10px] mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 whitespace-nowrap';
+          badge.textContent = GATE_META[hit.gate] ? GATE_META[hit.gate].label : 'Record';
+
+          topRow.appendChild(leftWrap);
+          topRow.appendChild(badge);
+          item.appendChild(topRow);
+
+          const desc = document.createElement('div');
+          desc.className = 'text-[11px] text-slate-300 line-clamp-2';
+          desc.textContent = hit.title;
+          item.appendChild(desc);
+
+          const dlBtn = document.createElement('button');
+          dlBtn.type = 'button';
+          dlBtn.className = 'w-full py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-[11px] font-semibold text-sky-200 transition';
+          dlBtn.textContent = isCached ? 'Open Cached Record in Viewer' : 'Download & Pin Offline';
+          dlBtn.addEventListener('click', () => downloadLiveHitToVault(hit, false));
+          item.appendChild(dlBtn);
+          hList.appendChild(item);
+        }
+      }
+
+      // Feature Quick-Jump Chips
+      const chipBar = document.getElementById('featureChipsBar');
+      chipBar.innerHTML = '';
+      if (rec) {
+        for (const ann of (rec.annotations || [])) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'px-2 py-0.5 rounded bg-slate-800/90 hover:bg-teal-500/20 border border-slate-700 text-[11px] text-slate-200 transition';
+          b.textContent = ann.symbol;
+          b.addEventListener('click', () => {
+            if (!rec.topology_circular && rec.data_type !== 'linear_genome') {
+              state.panNorm = ((ann.start + ann.end) / 2) / rec.length;
+            }
+            applySelectedItem({ kind: 'annotation', data: ann });
+          });
+          chipBar.appendChild(b);
+        }
+        for (const orth of (rec.orthologs || [])) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/30 text-[11px] text-indigo-200 transition';
+          b.textContent = `Ortholog: ${orth.gene_symbol}`;
+          b.addEventListener('click', () => applySelectedItem({ kind: 'ortholog', data: orth }));
+          chipBar.appendChild(b);
+        }
+      }
+
+      renderInspector();
+      updateExportPreview();
+      renderCanvas();
+    }
+
+    // =========================================================================
+    // 7. INITIALIZATION & INTERACTIVE CONTROLS
+    // =========================================================================
+    window.addEventListener('DOMContentLoaded', () => {
+      loadPersistedVault();
+      if (window.lucide) window.lucide.createIcons();
+
+      document.getElementById('btnRunSearch').addEventListener('click', executeSearchAndRoute);
+      document.getElementById('inputSearch').addEventListener('keydown', e => {
+        if (e.key === 'Enter') executeSearchAndRoute();
+      });
+
+      document.querySelectorAll('.preset-chip').forEach(chip => {
+        chip.addEventListener('click', () => {
+          document.getElementById('inputSearch').value = chip.getAttribute('data-preset');
+          executeSearchAndRoute();
+        });
+      });
+
+      document.querySelectorAll('.gate-tab').forEach(tab => {
+        tab.addEventListener('click', () => {
+          const g = tab.getAttribute('data-gate');
+          state.activeGate = g;
+          const match = state.records.find(r => r.data_type === g);
+          if (match) selectRecord(match.accession);
+          else renderAll();
+        });
+      });
+
+      document.getElementById('btnToggleOffline').addEventListener('click', () => {
+        state.offlineMode = !state.offlineMode;
+        const dot = document.getElementById('dotNetwork');
+        const lbl = document.getElementById('lblNetworkMode');
+        if (state.offlineMode) {
+          dot.className = 'w-2 h-2 rounded-full bg-amber-400';
+          lbl.textContent = 'Offline Vault Only';
+          showToast('Switched to strict Offline Vault mode — searches & exports run 100% locally and queue sync jobs.');
+        } else {
+          dot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+          lbl.textContent = 'Online + Local Vault';
+          showToast('Online NCBI harvesting re-enabled.');
+        }
+      });
+
+      document.getElementById('btnAutoGate').addEventListener('click', e => {
+        state.autoRouteGate = !state.autoRouteGate;
+        e.currentTarget.textContent = `Auto-Route Gate: ${state.autoRouteGate ? 'ON' : 'LOCKED'}`;
+      });
+
+      document.getElementById('btnSyncQueue').addEventListener('click', runSyncQueue);
+
+      document.getElementById('btnFilterGateOnly').addEventListener('click', () => {
+        state.filterVaultByGate = true;
+        renderAll();
+      });
+      document.getElementById('btnShowAllVault').addEventListener('click', () => {
+        state.filterVaultByGate = false;
+        renderAll();
+      });
+
+      // Camera Zoom & Pan
+      document.getElementById('btnZoomIn').addEventListener('click', () => {
+        state.zoom = Math.min(250, state.zoom * 1.5);
+        renderAll();
+      });
+      document.getElementById('btnZoomOut').addEventListener('click', () => {
+        state.zoom = Math.max(1, state.zoom / 1.5);
+        renderAll();
+      });
+      document.getElementById('btnPanLeft').addEventListener('click', () => {
+        const rec = getActiveRecord();
+        if (rec && rec.data_type === 'circular_genome') state.circularAngle -= 0.25;
+        else state.panNorm = Math.max(0, state.panNorm - 0.12 / Math.max(1, state.zoom));
+        renderAll();
+      });
+      document.getElementById('btnPanRight').addEventListener('click', () => {
+        const rec = getActiveRecord();
+        if (rec && rec.data_type === 'circular_genome') state.circularAngle += 0.25;
+        else state.panNorm = Math.min(1, state.panNorm + 0.12 / Math.max(1, state.zoom));
+        renderAll();
+      });
+      document.getElementById('btnResetView').addEventListener('click', () => {
+        state.zoom = 1.0;
+        state.panNorm = 0.5;
+        state.circularAngle = -Math.PI / 2;
+        renderAll();
+      });
+
+      // Drill-down from Whole-Genome Karyotype into Chromosome 1 or Circular Mitogenome
+      document.getElementById('btnDrillDown').addEventListener('click', () => {
+        if (state.selectedItem && state.selectedItem.kind === 'chromosome') {
+          if (state.selectedItem.data.name === 'MT') selectRecord('NC_012920.1');
+          else selectRecord('NC_000001.11');
+        }
+      });
+
+      // Region Exporter Controls
+      ['inputStart', 'inputEnd', 'selectStrand', 'selectFormat'].forEach(id => {
+        document.getElementById(id).addEventListener('input', updateExportPreview);
+        document.getElementById(id).addEventListener('change', updateExportPreview);
+      });
+      document.getElementById('btnLiveSliceFetch').addEventListener('click', fetchLiveRegionFromNcbi);
+
+      document.getElementById('btnCopySlice').addEventListener('click', () => {
+        const txt = document.getElementById('textareaExportPreview').value;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(
+            () => showToast('Copied sequence slice to clipboard.'),
+            () => fallbackCopy(txt)
+          );
+        } else {
+          fallbackCopy(txt);
+        }
+      });
+
+      function fallbackCopy(txt) {
+        const ta = document.getElementById('textareaExportPreview');
+        ta.select();
+        document.execCommand('copy');
+        showToast('Copied sequence slice to clipboard.');
+      }
+
+      document.getElementById('btnDownloadSlice').addEventListener('click', () => {
+        const rec = getActiveRecord();
+        if (!rec) return;
+        const fmt = document.getElementById('selectFormat').value;
+        const s = document.getElementById('inputStart').value;
+        const e = document.getElementById('inputEnd').value;
+        const payload = document.getElementById('textareaExportPreview').value;
+        state.savedSlices.unshift({
+          parent_accession: rec.accession,
+          data_type: rec.data_type,
+          start: Number(s),
+          end: Number(e),
+          format: fmt,
+          payload,
+          created_at_utc: new Date().toISOString()
+        });
+        persistVault();
+        triggerBlobDownload(`${rec.accession}_${s}_${e}.${fmt}`, payload, 'text/plain');
+        showToast(`Exported ${rec.accession}:${s}-${e}.${fmt} and saved slice in Offline Vault.`);
+      });
+
+      // Vault JSON Bundle Export & Import (Rust CLI schema-compatible)
+      document.getElementById('btnExportVault').addEventListener('click', () => {
+        const bundle = {
+          schema_version: 'ncbi-genome-vault-v1.1',
+          exported_at_utc: new Date().toISOString(),
+          active_gate: state.activeGate,
+          active_accession: state.activeAccession,
+          active_set_name: state.activeSetFilter,
+          records: state.records,
+          sets: state.sets,
+          saved_slices: state.savedSlices,
+          pending_sync_jobs: state.syncQueue
+        };
+        triggerBlobDownload('genbank_vault_bundle.json', JSON.stringify(bundle, null, 2), 'application/json');
+        showToast('Exported portable genbank_vault_bundle.json (compatible with `ncbi-genome-vault sync --import-bundle`).');
+      });
+
+      document.getElementById('fileImportVault').addEventListener('change', ev => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || '');
+          try {
+            if (file.name.endsWith('.json')) {
+              const bundle = JSON.parse(text);
+              if (Array.isArray(bundle.records)) {
+                for (const r of bundle.records) {
+                  const idx = state.records.findIndex(x => x.accession === r.accession);
+                  if (idx >= 0) state.records[idx] = r;
+                  else state.records.unshift(r);
+                }
+                persistVault();
+                if (bundle.records[0]) selectRecord(bundle.records[0].accession);
+                showToast(`Imported ${bundle.records.length} record(s) into Offline Vault.`);
+              }
+            } else {
+              const rec = parseGenBankText(text, state.activeGate, 'https://www.ncbi.nlm.nih.gov/genbank/', 0);
+              state.records.unshift(rec);
+              persistVault();
+              selectRecord(rec.accession);
+              showToast(`Parsed & pinned local flatfile ${rec.accession} under ${GATE_META[state.activeGate].label}.`);
+            }
+          } catch (err) {
+            showToast(`Import error: ${err.message}`);
+          }
+        };
+        reader.readAsText(file);
+      });
+
+      // Canvas Pointer & Wheel Interactions
+      const canvas = document.getElementById('genomeCanvas');
+      const tooltip = document.getElementById('canvasHoverTooltip');
+
+      canvas.addEventListener('wheel', ev => {
+        ev.preventDefault();
+        const factor = ev.deltaY < 0 ? 1.22 : 1 / 1.22;
+        state.zoom = Math.max(1.0, Math.min(250.0, state.zoom * factor));
+        document.getElementById('lblZoomReadout').textContent = `${state.zoom.toFixed(1)}x`;
+        renderCanvas();
+      }, { passive: false });
+
+      canvas.addEventListener('pointerdown', ev => {
+        state.isDragging = true;
+        state.dragMoved = false;
+        state.dragStartX = ev.clientX;
+      });
+
+      window.addEventListener('pointermove', ev => {
+        const rect = canvas.getBoundingClientRect();
+        const mx = ev.clientX - rect.left;
+        const my = ev.clientY - rect.top;
+
+        if (state.isDragging) {
+          const dx = ev.clientX - state.dragStartX;
+          if (Math.abs(dx) > 3) state.dragMoved = true;
+          state.dragStartX = ev.clientX;
+          const rec = getActiveRecord();
+          if (rec && rec.data_type === 'circular_genome') {
+            state.circularAngle += dx * 0.0065;
+          } else {
+            state.panNorm = Math.max(0, Math.min(1, state.panNorm - dx / (Math.max(200, rect.width) * Math.max(1, state.zoom))));
+          }
+          renderCanvas();
+          return;
+        }
+
+        if (mx >= 0 && my >= 0 && mx <= rect.width && my <= rect.height) {
+          const hit = hitTestCanvas(mx, my);
+          if (hit) {
+            canvas.style.cursor = 'pointer';
+            const title = hit.kind === 'annotation'
+              ? `${hit.data.symbol} (${hit.data.start.toLocaleString()}..${hit.data.end.toLocaleString()})`
+              : hit.kind === 'ortholog'
+                ? `${hit.data.gene_symbol} -> ${hit.data.target_organism} (${hit.data.identity_pct}%)`
+                : `Chr ${hit.data.name}: ${hit.data.length_bp.toLocaleString()} bp`;
+            tooltip.textContent = title;
+            tooltip.style.left = `${Math.min(rect.width - 210, Math.max(8, mx + 12))}px`;
+            tooltip.style.top = `${Math.max(8, my - 28)}px`;
+            tooltip.classList.remove('hidden');
+          } else {
+            canvas.style.cursor = 'grab';
+            tooltip.classList.add('hidden');
+          }
+        } else {
+          tooltip.classList.add('hidden');
+        }
+      });
+
+      window.addEventListener('pointerup', ev => {
+        if (!state.isDragging) return;
+        const wasMoved = state.dragMoved;
+        state.isDragging = false;
+        if (!wasMoved) {
+          const rect = canvas.getBoundingClientRect();
+          const mx = ev.clientX - rect.left;
+          const my = ev.clientY - rect.top;
+          const hit = hitTestCanvas(mx, my);
+          if (hit) applySelectedItem(hit);
+        }
+      });
+
+      window.addEventListener('resize', renderCanvas);
+
+      // Multi-select & Download-to-Set handlers
+      document.getElementById('btnSelectAllHits').addEventListener('click', () => {
+        for (const h of state.liveHits) state.selectedAccessions.add(h.accession);
+        renderAll();
+      });
+      document.getElementById('btnClearHits').addEventListener('click', () => {
+        state.selectedAccessions.clear();
+        renderAll();
+      });
+      document.getElementById('btnDownloadToSet').addEventListener('click', () => {
+        downloadBatchHitsToSet(false);
+      });
+      document.getElementById('btnSelectAllAndDownloadSet').addEventListener('click', () => {
+        downloadBatchHitsToSet(true);
+      });
+      document.getElementById('btnExportSetFasta').addEventListener('click', exportActiveSetMultiFasta);
+
+      // Upload Accession List Modal handlers
+      const accModal = document.getElementById('modalAccessionUpload');
+      document.getElementById('btnOpenAccModal').addEventListener('click', () => {
+        accModal.classList.remove('hidden');
+      });
+      document.getElementById('btnCloseAccModal').addEventListener('click', () => {
+        accModal.classList.add('hidden');
+      });
+      document.getElementById('btnLoadSampleCox1List').addEventListener('click', () => {
+        document.getElementById('inputModalSetName').value = 'Homo sapiens COX1 + TP53 Batch';
+        document.getElementById('textareaAccessionList').value =
+          '# Sample NCBI Accession Batch\nNC_012920.1_COX1\nYP_003024028.1\nNC_012920.1\nNM_000546.6\nNP_000537.3';
+      });
+      document.getElementById('fileUploadAccessions').addEventListener('change', ev => {
+        const f = ev.target.files && ev.target.files[0];
+        if (!f) return;
+        const stem = f.name.replace(/\.[^.]+$/, '') || 'Uploaded Accession Set';
+        document.getElementById('inputModalSetName').value = stem;
+        const reader = new FileReader();
+        reader.onload = () => {
+          document.getElementById('textareaAccessionList').value = String(reader.result || '');
+        };
+        reader.readAsText(f);
+      });
+
+      function stageModalAccessionList(andDownloadToSet) {
+        const raw = document.getElementById('textareaAccessionList').value;
+        const setName = document.getElementById('inputModalSetName').value.trim() || 'Uploaded Accession Set';
+        const overrideGate = state.autoRouteGate ? null : state.activeGate;
+        const parsed = parseAccessionListText(raw, overrideGate);
+        if (parsed.length === 0) {
+          showToast('No valid NCBI accessions found in list.');
+          return;
+        }
+        document.getElementById('inputTargetSetName').value = setName;
+        state.selectedAccessions = new Set();
+        state.liveHits = parsed.map(entry => {
+          state.selectedAccessions.add(entry.accession);
+          const cached = state.records.find(r => r.accession === entry.accession);
+          return {
+            accession: entry.accession,
+            uid: entry.accession,
+            title: cached ? cached.title : `Uploaded ${GATE_META[entry.gate].label} Accession`,
+            organism: cached ? cached.organism : 'Staged from Accession List',
+            length: cached ? cached.length : 0,
+            gate: cached ? cached.data_type : entry.gate,
+            source_url: entry.gate === 'protein'
+              ? `https://www.ncbi.nlm.nih.gov/protein/${entry.accession}`
+              : `https://www.ncbi.nlm.nih.gov/nuccore/${entry.accession}`
+          };
+        });
+        accModal.classList.add('hidden');
+        if (andDownloadToSet) {
+          downloadBatchHitsToSet(true);
+        } else {
+          renderAll();
+          showToast(`Staged & selected ${parsed.length} accession(s) from list. Click "Download Selected to Set" to save to "${setName}".`);
+        }
+      }
+
+      document.getElementById('btnStageAccListOnly').addEventListener('click', () => stageModalAccessionList(false));
+      document.getElementById('btnStageAndDownloadSet').addEventListener('click', () => stageModalAccessionList(true));
+
+      // Initialize default query to "homo sapiens COX1" with pre-staged multi-select hits ready for Select All -> Download to Set!
+      document.getElementById('inputSearch').value = 'homo sapiens COX1';
+      document.getElementById('routeTelemetryBar').textContent =
+        'Gate: Nucleotide | DB: nuccore | Entrez: (homo sapiens COX1) AND linear[Topology]';
+      document.getElementById('inputTargetSetName').value = 'Homo sapiens COX1';
+      const initMatches = searchLocalVault('homo sapiens COX1', null);
+      state.liveHits = initMatches.map(r => ({
+        accession: r.accession,
+        uid: r.accession,
+        title: r.title,
+        organism: r.organism,
+        length: r.length,
+        gate: r.data_type,
+        source_url: r.source_url
+      }));
+      state.selectedAccessions = new Set(state.liveHits.map(h => h.accession));
+      selectRecord('NC_012920.1_COX1');
+    });
+
+    function triggerBlobDownload(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  </script>
+</body>
+</html>

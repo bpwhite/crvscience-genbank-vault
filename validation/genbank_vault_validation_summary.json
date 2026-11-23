@@ -1,0 +1,134 @@
+{
+  "app": "GenBankVault",
+  "repo": "crvscience-genbank-vault",
+  "version": "1.1.0",
+  "license": "GPL-3.0-or-later",
+  "repository": "https://github.com/bpwhite/crvscience-genbank-vault",
+  "binary": "23_GenBank-Vault.exe",
+  "binaryBytes": 14454272,
+  "preprintId": "APP-PREPRINT-24",
+  "slug": "genbank-vault-ncbi-5gate-multifasta",
+  "srcModulesCount": 11,
+  "srcModules": [
+    "exporter.rs",
+    "gui.rs",
+    "icon.rs",
+    "lib.rs",
+    "main.rs",
+    "models.rs",
+    "ncbi_client.rs",
+    "parsers.rs",
+    "query_router.rs",
+    "seed_catalog.rs",
+    "vault_sqlite.rs"
+  ],
+  "gatedModalitiesCount": 5,
+  "gatedModalities": [
+    "Nucleotide",
+    "Protein",
+    "Circular Genome",
+    "Linear Chromosome",
+    "Linear Genome"
+  ],
+  "seededCatalogRecords": 10,
+  "testsPassed": 7,
+  "testsTotal": 7,
+  "cargoTests": {
+    "unitAndIntegration": 7,
+    "passed": 7,
+    "failed": 0
+  },
+  "unsafeCode": "forbidden_in_library_and_tests_deny_only_windows_attach_console_gpl3",
+  "screenshots": [
+    {
+      "file": "genbank_vault_view1_chromosome.png",
+      "width": 1600,
+      "height": 1000,
+      "bytes": 175175
+    },
+    {
+      "file": "genbank_vault_view2_circular.png",
+      "width": 1600,
+      "height": 1000,
+      "bytes": 183271
+    },
+    {
+      "file": "genbank_vault_view3_multifasta.png",
+      "width": 1600,
+      "height": 1000,
+      "bytes": 270965
+    }
+  ],
+  "cliVerifications": {
+    "version": "ncbi-genome-vault 1.1.0",
+    "routedSearchOffline": {
+      "query": "homo sapiens COX1",
+      "routedSummary": "Routed Query => Gate: Nucleotide | DB: nuccore | Term: (homo sapiens COX1) AND biomol_mrna[PROP] OR (homo sapiens COX1 AND linear[Topology] NOT \"complete genome\"[Title])",
+      "matchedCount": 3,
+      "matches": [
+        {
+          "accession": "NC_012920.1_COX1",
+          "gate": "Nucleotide"
+        },
+        {
+          "accession": "YP_003024028.1",
+          "gate": "Protein"
+        },
+        {
+          "accession": "NC_012920.1",
+          "gate": "Circular Genome"
+        }
+      ]
+    },
+    "importListSampleCox1": {
+      "sourceFile": "sample_cox1_accessions.txt",
+      "setName": "Empirical Batch Set",
+      "importedCount": 5,
+      "cachedCount": 5,
+      "queuedOffline": 0
+    },
+    "setMultiFastaDefault": {
+      "setName": "Homo sapiens COX1",
+      "records": 3,
+      "totalResidues": 18624,
+      "combinedBytes": 19404,
+      "wrapWidth": 70,
+      "headerStyle": "rich"
+    },
+    "setMultiFastaNucleotide60": {
+      "alphabet": "nucleotide",
+      "headerStyle": "accession",
+      "wrapWidth": 60,
+      "records": 2,
+      "accessions": [
+        "NC_012920.1_COX1",
+        "NC_012920.1"
+      ],
+      "maxSeqLineLen": 60
+    },
+    "setMultiFastaProteinUnwrapped": {
+      "alphabet": "protein",
+      "headerStyle": "compact",
+      "wrapWidth": 0,
+      "headerLine": ">YP_003024028.1 | Homo sapiens | Protein | 513 aa",
+      "wrappedLines": 1,
+      "lengthAa": 513
+    },
+    "circularOriginWrap": {
+      "header": ">NC_012920.1:16550-20(+) [Circular Genome] Homo sapiens (40 bp)",
+      "lengthBp": 40,
+      "sequence": "TTTGGTATTTTCGTCTGGGGGATCACAGGTCTATCACCCT"
+    },
+    "reverseComplementSlice": {
+      "region": "NM_000546.6:1-12",
+      "forwardSeq": "ATGGAGGAGCCG",
+      "reverseComplementSeq": "CGGCTCCTCCAT"
+    },
+    "portableBundleRoundTrip": {
+      "schemaVersion": "ncbi-genome-vault-v1.1",
+      "exportedRecords": 10,
+      "exportedSets": 3,
+      "importedRecords": 10
+    }
+  }
+}
