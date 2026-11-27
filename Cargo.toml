@@ -8,6 +8,8 @@ description = "Safe-Rust native NCBI 5-type gated downloader, accession-list bat
 repository = "https://github.com/bpwhite/crvscience-genbank-vault"
 keywords = ["bioinformatics", "ncbi", "genbank", "genomics", "sqlite"]
 categories = ["science", "visualization", "command-line-utilities"]
+homepage = "https://crvscience.com/apps"
+readme = "README.md"
 
 [dependencies]
 eframe = { version = "0.31", default-features = true, features = ["wgpu", "persistence"] }

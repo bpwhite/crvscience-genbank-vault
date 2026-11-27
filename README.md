@@ -6,6 +6,8 @@
 [![Rust Safe Code](https://img.shields.io/badge/unsafe-forbidden%20in%20lib-teal.svg)](src/lib.rs)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24451850-indigo.svg)](https://doi.org/10.5281/zenodo.24451850)
 
+![GenBankVault Workbench](validation/headless_screenshot.png)
+
 GenBankVault (`ncbi-genome-vault v1.1.0`) is a standalone, native Rust (`eframe`/`egui 0.31` + `wgpu 24.0` + `rusqlite 0.33` + `ureq 2.12`) bioinformatics workstation for querying NCBI Entrez & Datasets v2 across **5 mutually gated biological data modalities**, staging multi-select search results or batch accession lists directly into named SQLite Sets, exporting clean Multi-FASTA datasets, and inspecting chromosomes, circular replicons, nucleotide loci, and protein hydropathy architectures interactively.
 
 ---
