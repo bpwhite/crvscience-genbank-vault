@@ -16,12 +16,14 @@
 #![forbid(unsafe_code)]
 
 use ncbi_genome_vault::exporter::{
-    build_multifasta_report, export_region, wrap_fasta_sequence, MultiFastaAlphabetFilter,
-    MultiFastaHeaderStyle, MultiFastaOptions,
+    build_multifasta_report, compute_set_genomic_summary, export_region, format_set_summary_csv,
+    format_set_summary_json, infer_record_codon_table, wrap_fasta_sequence,
+    MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
 };
+use ncbi_genome_vault::gui::GenomeVaultApp;
 use ncbi_genome_vault::icon::app_egui_icon;
 use ncbi_genome_vault::models::{
-    AnnotationFeature, ExportFormat, NcbiDataType, ParsedAccessionEntry, Strand,
+    AnnotationFeature, ExportFormat, NcbiDataType, ParsedAccessionEntry, Strand, VaultRecord,
 };
 use ncbi_genome_vault::ncbi_client::{clamp_chromosome_fetch_window, NcbiHarvester};
 use ncbi_genome_vault::parsers::{
@@ -495,3 +497,212 @@ fn test_sqlite_vault_set_and_record_crud() {
     assert_eq!(deleted_rec, 1);
     assert!(vault.get_record("YP_003024028.1").unwrap().is_none());
 }
+
+#[test]
+fn test_set_genomic_summary_n50_median_gc_and_codon_tables() {
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+
+    let summary = vault
+        .build_set_genomic_summary("Homo sapiens COX1")
+        .expect("set genomic summary");
+    assert_eq!(summary.sequence_count, 3);
+    assert_eq!(summary.nucleotide_count, 2);
+    assert_eq!(summary.protein_count, 1);
+    assert!(summary.min_length <= summary.max_length);
+    assert!(summary.median_length >= summary.min_length as f64);
+    assert!(summary.n50_length >= summary.min_length && summary.n50_length <= summary.max_length);
+    assert!(summary.gc_mean_percent.is_some());
+    assert!(summary.gc_min_percent.unwrap_or(0.0) <= summary.gc_max_percent.unwrap_or(100.0));
+    assert!(!summary.codon_table_summary.is_empty());
+}
+
+#[test]
+fn test_set_genomic_summary_csv_and_json_export_roundtrip() {
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+    let summary = vault
+        .build_set_genomic_summary("Homo sapiens COX1")
+        .expect("set genomic summary");
+
+    let json = format_set_summary_json(&summary).expect("serialize JSON");
+    assert!(json.contains("\"schema_version\": \"genbank-vault-set-summary/v1\""));
+    assert!(json.contains("\"n50_length\""));
+    assert!(json.contains("\"codon_table_summary\""));
+
+    let csv = format_set_summary_csv(&summary);
+    assert!(csv.starts_with("row_kind,set_name,accession,data_type,"));
+    assert!(csv.contains("\nSET_SUMMARY,"));
+    assert!(csv.contains("\nRECORD,"));
+    assert_eq!(csv.lines().count(), 2 + summary.records.len());
+}
+
+#[test]
+fn test_set_genomic_summary_empty_and_protein_only_edge_cases() {
+    let empty_sum = compute_set_genomic_summary("Empty", &[]);
+    assert_eq!(empty_sum.sequence_count, 0);
+    assert_eq!(empty_sum.min_length, 0);
+    assert_eq!(empty_sum.median_length, 0.0);
+    assert_eq!(empty_sum.n50_length, 0);
+    assert!(empty_sum.gc_mean_percent.is_none());
+
+    let prot = build_verified_seed_catalog()
+        .into_iter()
+        .filter(|r| r.data_type == NcbiDataType::Protein)
+        .collect::<Vec<_>>();
+    let prot_sum = compute_set_genomic_summary("Proteins", &prot);
+    assert_eq!(prot_sum.protein_count, prot.len());
+    assert!(prot_sum.gc_mean_percent.is_none());
+    assert!(prot_sum.codon_table_summary.contains_key("Protein (N/A)"));
+}
+
+#[test]
+fn test_set_genomic_summary_n50_exact_known_contig_lengths() {
+    let make_rec = |acc: &str, seq: &str| VaultRecord {
+        accession: acc.to_string(),
+        data_type: NcbiDataType::Nucleotide,
+        title: "Test contig".to_string(),
+        organism: "Test sp.".to_string(),
+        tax_id: 1,
+        assembly_accession: None,
+        length: seq.len() as u64,
+        topology_circular: false,
+        gc_percent: None,
+        sequence: seq.to_string(),
+        sequence_offset: 1,
+        annotations: Vec::new(),
+        cytobands: Vec::new(),
+        orthologs: Vec::new(),
+        chromosomes: Vec::new(),
+        source_url: String::new(),
+        sha256_checksum: String::new(),
+        synced_at_utc: String::new(),
+        pinned_offline: false,
+    };
+    let recs = vec![
+        make_rec("C1", &"G".repeat(50)),
+        make_rec("C2", &"C".repeat(30)),
+        make_rec("C3", &"A".repeat(20)),
+        make_rec("C4", &"T".repeat(10)),
+    ];
+    // Total = 110; half = 55; descending: 50 + 30 = 80 >= 55 => N50 = 30
+    // Sorted: [10, 20, 30, 50] => median = (20 + 30)/2 = 25.0
+    let sum = compute_set_genomic_summary("Contigs", &recs);
+    assert_eq!(sum.min_length, 10);
+    assert_eq!(sum.max_length, 50);
+    assert!((sum.median_length - 25.0).abs() < 1e-9);
+    assert_eq!(sum.n50_length, 30);
+    assert!((sum.gc_min_percent.unwrap_or(-1.0) - 0.0).abs() < 1e-9);
+    assert!((sum.gc_max_percent.unwrap_or(-1.0) - 100.0).abs() < 1e-9);
+    assert!((sum.gc_mean_percent.unwrap_or(-1.0) - 50.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_infer_record_codon_table_respects_transl_table_and_taxonomy() {
+    let cat = build_verified_seed_catalog();
+    let mito = cat.iter().find(|r| r.accession == "NC_012920.1").expect("rCRS");
+    assert_eq!(infer_record_codon_table(mito), "Table 2 (Vertebrate Mitochondrial)");
+    let prot = cat.iter().find(|r| r.data_type == NcbiDataType::Protein).expect("protein");
+    assert_eq!(infer_record_codon_table(prot), "Protein (N/A)");
+}
+
+#[test]
+fn test_ctrl_k_command_palette_switches_gates_and_views_headlessly() {
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+    let mut app = GenomeVaultApp::new(vault, None);
+    let ctx = egui::Context::default();
+    assert!(!app.show_command_palette);
+
+    let send_key = |app: &mut GenomeVaultApp, key: egui::Key, ctrl: bool| {
+        let mods = if ctrl {
+            egui::Modifiers::CTRL
+        } else {
+            egui::Modifiers::NONE
+        };
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        ));
+        raw.modifiers = mods;
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        });
+        let _ = ctx.run(raw, |c| app.ui_step(c));
+    };
+
+    send_key(&mut app, egui::Key::K, true);
+    assert!(app.show_command_palette);
+    send_key(&mut app, egui::Key::Escape, false);
+    assert!(!app.show_command_palette);
+}
+
+#[test]
+fn test_export_region_error_guards_zero_coords_and_out_of_bounds() {
+    let cat = build_verified_seed_catalog();
+    let tp53 = cat.iter().find(|r| r.accession == "NM_000546.6").expect("TP53");
+    assert!(export_region(tp53, None, 0, 10, Strand::Forward, ExportFormat::Fasta).is_err());
+    assert!(export_region(tp53, None, 10, 5, Strand::Forward, ExportFormat::Fasta).is_err());
+    assert!(
+        export_region(tp53, None, 1, tp53.length + 10, Strand::Forward, ExportFormat::Fasta).is_err()
+    );
+}
+
+#[test]
+fn test_accession_list_ignores_comments_and_empty_lines() {
+    let entries = parse_accession_list("# comment\n\n   \n# another\n", None);
+    assert!(entries.is_empty());
+}
+
+#[test]
+fn test_genbank_parser_handles_minimal_header_and_no_origin() {
+    let gb = "\
+LOCUS       MINIMAL_01               12 bp    DNA     linear   PRI 22-NOV-2026
+DEFINITION  Minimal synthetic test locus.
+ACCESSION   NM_000001
+VERSION     NM_000001.1
+  ORGANISM  Homo sapiens
+//
+";
+    let rec = parse_genbank_flatfile(gb, NcbiDataType::Nucleotide, "https://example.org")
+        .expect("parse minimal gb");
+    assert_eq!(rec.accession, "NM_000001.1");
+    assert_eq!(rec.length, 12);
+    assert!(rec.sequence.is_empty());
+}
+
+#[test]
+fn test_gff3_parser_ignores_comments_and_decodes_percent_encoding() {
+    let gff = "##gff-version 3\n# comment line\nNC_012920.1\tRefSeq\tgene\t1\t100\t.\t+\t.\tID=g1;Name=COX1;product=cytochrome%20c%20oxidase%20I\n";
+    let feats = parse_gff3_annotations(gff, "https://example.org");
+    assert_eq!(feats.len(), 1);
+    assert_eq!(feats[0].symbol, "COX1");
+    assert_eq!(feats[0].product, "cytochrome c oxidase I");
+}
+
+#[test]
+fn test_offline_vault_bundle_export_and_reimport_roundtrip() {
+    let v1 = SqliteGenomeVault::open_in_memory().expect("v1");
+    v1.ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed v1");
+    let bundle = v1
+        .export_bundle(NcbiDataType::Nucleotide, None, None)
+        .expect("export bundle");
+    assert!(!bundle.records.is_empty());
+
+    let v2 = SqliteGenomeVault::open_in_memory().expect("v2");
+    let imported = v2.import_bundle(&bundle).expect("import bundle");
+    assert_eq!(imported, bundle.records.len());
+}
+

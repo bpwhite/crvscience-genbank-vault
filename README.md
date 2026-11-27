@@ -52,6 +52,7 @@ Text-editing boxes and modal dialogs guard all global single-key shortcuts via `
 | Control / Key | Action | Scope |
 | :--- | :--- | :--- |
 | `Ctrl+F` | Focus the NCBI search bar | Main Window (modals closed) |
+| `Ctrl+K` / `Cmd+K` | Open fuzzy **Command Palette** modal (jump across 5 gates, cached records, Sets, and export formats) | Global |
 | `1` – `5` | Switch active modality gate (`Nucleotide` -> `Linear Genome`) & jump to matching cached record | Single Record Viewer |
 | `M` | Toggle between **Single Record Viewer** and **Set Multi-FASTA View** | Main Workspace |
 | `+` / `=` | Zoom in (`1.45x`, up to `250x`) | Record Viewer Canvas |
@@ -88,9 +89,10 @@ ncbi-genome-vault search "homo sapiens COX1" --offline --download-all --to-set "
 # Batch import an accession list (.txt / .csv / .tsv) into a Set
 ncbi-genome-vault import-list sample_cox1_accessions.txt --set "COX1 Panel" --offline
 
-# List Sets or export a wrapped / filtered Set Multi-FASTA
+# List Sets or export a wrapped / filtered Set Multi-FASTA or Set Genomic Summary (CSV/JSON)
 ncbi-genome-vault sets
 ncbi-genome-vault sets --export-fasta "Homo sapiens COX1" --output cox1.fasta --wrap 60 --header-style accession --alphabet nucleotide
+ncbi-genome-vault sets --summary "Homo sapiens COX1" --summary-json cox1_summary.json --summary-csv cox1_summary.csv
 
 # Direct gated accession fetch pinned to SQLite
 ncbi-genome-vault download NC_012920.1 --gate circular-genome --to-set "Mitogenomes"
@@ -115,7 +117,8 @@ cargo test --all-targets
 
 ### Observed Validation Metrics (`v1.1.0`)
 
-- **Test Suite (`cargo test --all-targets`)**: `12 passed; 0 failed` (`tests/integration_tests.rs`: 12 integration tests covering 5-gate routing, accession parsing, multi-line GenBank & GFF3 parsing, `GeneticCode::VertebrateMitochondrial` Table 2 translation `ATGATATGATAA -> MMW*`, `NZ_CP`/`CP` circular gate inference, circular origin-wrap + reverse-strand `GenBankSlice` coordinate flipping, GFF3 `##FASTA` seqid alignment, empty-sequence Multi-FASTA zero `ambig_count`, ESearch `OR` grouping parentheses, chromosome fetch window clamping, and full SQLite Set/Record CRUD).
+- **Test Suite (`cargo test --release`)**: `23 passed; 0 failed` (`tests/integration_tests.rs`: 23 integration tests covering 5-gate routing, accession parsing, multi-line GenBank & GFF3 parsing, `GeneticCode::VertebrateMitochondrial` Table 2 translation `ATGATATGATAA -> MMW*`, `NZ_CP`/`CP` circular gate inference, circular origin-wrap + reverse-strand `GenBankSlice` coordinate flipping, GFF3 `##FASTA` seqid alignment, empty-sequence Multi-FASTA zero `ambig_count`, ESearch `OR` grouping parentheses, chromosome fetch window clamping, full SQLite Set/Record CRUD, Set-wide comparative genomic summary metrics `min/median/max`, `N50`, `GC%`, codon-table distribution CSV/JSON export, and `Ctrl+K` command palette).
+- **Set Comparative Genomic Summary Metrics**: `compute_set_genomic_summary` & `build_set_genomic_summary` compute sequence count, min/median/max length, `N50`, `GC%` min/mean/max, and codon-table summary across Sets, wired into both the GUI Set Multi-FASTA panel (`Summary CSV` / `Summary JSON`) and `ncbi-genome-vault sets --summary`.
 - **Safety Posture**: `#![forbid(unsafe_code)]` enforced across library (`src/lib.rs`, all 9 library modules) and integration tests (`tests/integration_tests.rs`); `#![deny(unsafe_code)]` in `src/main.rs` with a single scoped `#[allow(unsafe_code)]` for Windows parent-console attachment on CLI invocations.
 - **Provenance & Checksums**: Every cached `VaultRecord` tracks canonical NCBI/UniProt URLs and a SHA-256 digest over `(accession, sequence, annotation_count)`.
 

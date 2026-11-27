@@ -16,8 +16,9 @@
 #![forbid(unsafe_code)]
 
 use crate::exporter::{
-    build_multifasta_report, export_region, wrap_fasta_sequence, MultiFastaAlphabetFilter,
-    MultiFastaHeaderStyle, MultiFastaOptions, MultiFastaReport,
+    build_multifasta_report, compute_set_genomic_summary, export_region, format_set_summary_csv,
+    format_set_summary_json, wrap_fasta_sequence, MultiFastaAlphabetFilter, MultiFastaHeaderStyle,
+    MultiFastaOptions, MultiFastaReport,
 };
 use crate::models::{
     AnnotationFeature, ChromosomeSummary, ExportFormat, NcbiDataType, OfflineVaultBundle,
@@ -267,6 +268,10 @@ pub struct GenomeVaultApp {
     cached_multifasta: Option<MultiFastaReport>,
     multifasta_dirty: bool,
     pub show_about_window: bool,
+    pub show_command_palette: bool,
+    command_palette_query: String,
+    command_palette_selected: usize,
+    focus_command_palette: bool,
 
     active_network_job: Option<ActiveNetworkJob>,
     next_job_id: u64,
@@ -347,6 +352,10 @@ impl GenomeVaultApp {
             cached_multifasta: None,
             multifasta_dirty: true,
             show_about_window: false,
+            show_command_palette: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
+            focus_command_palette: false,
             active_network_job: None,
             next_job_id: 0,
             worker_tx,
@@ -1142,10 +1151,53 @@ impl GenomeVaultApp {
         let any_modal = self.show_accession_upload_modal
             || self.show_import_bundle_modal
             || self.show_settings_modal
-            || self.show_about_window;
+            || self.show_about_window
+            || self.show_command_palette;
         let wants_kb = ctx.wants_keyboard_input();
 
-        ctx.input(|i| {
+        let ctrl_k = ctx.input(|i| {
+            (i.modifiers.ctrl || i.modifiers.command || i.modifiers.mac_cmd)
+                && i.key_pressed(egui::Key::K)
+        });
+        if ctrl_k {
+            self.show_command_palette = !self.show_command_palette;
+            if self.show_command_palette {
+                self.command_palette_query.clear();
+                self.command_palette_selected = 0;
+                self.focus_command_palette = true;
+            }
+        } else if self.show_command_palette {
+            let (esc, up, down, enter) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            let matches = self.filtered_palette_items();
+            if esc {
+                self.show_command_palette = false;
+            } else if !matches.is_empty() {
+                if self.command_palette_selected >= matches.len() {
+                    self.command_palette_selected = 0;
+                }
+                if up {
+                    self.command_palette_selected = self
+                        .command_palette_selected
+                        .checked_sub(1)
+                        .unwrap_or(matches.len() - 1);
+                } else if down {
+                    self.command_palette_selected =
+                        (self.command_palette_selected + 1) % matches.len();
+                } else if enter {
+                    let action = matches[self.command_palette_selected].action.clone();
+                    self.show_command_palette = false;
+                    self.execute_palette_action(action);
+                }
+            }
+        } else {
+            ctx.input(|i| {
             if i.key_pressed(egui::Key::F1) {
                 self.show_about_window = !self.show_about_window;
             }
@@ -1206,6 +1258,7 @@ impl GenomeVaultApp {
                 }
             }
         });
+        }
 
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(13, 18, 26);
@@ -2079,6 +2132,10 @@ impl GenomeVaultApp {
             }
         });
 
+        if self.show_command_palette {
+            self.render_command_palette_modal(ctx);
+        }
+
         if self.show_about_window {
             let mut open = self.show_about_window;
             egui::Window::new("About GenBankVault")
@@ -2653,6 +2710,20 @@ impl GenomeVaultApp {
                     &report.combined_fasta,
                 );
             }
+            if ui
+                .button("Summary CSV")
+                .on_hover_text("Export Set-wide comparative genomic summary metrics (N50, median, GC%, codon tables) as CSV")
+                .clicked()
+            {
+                self.export_active_set_summary(false);
+            }
+            if ui
+                .button("Summary JSON")
+                .on_hover_text("Export Set-wide comparative genomic summary metrics (N50, median, GC%, codon tables) as JSON")
+                .clicked()
+            {
+                self.export_active_set_summary(true);
+            }
         });
 
         ui.add_space(3.0);
@@ -2716,6 +2787,11 @@ impl GenomeVaultApp {
 
         ui.add_space(4.0);
 
+        let set_summary = compute_set_genomic_summary(
+            &report.set_name,
+            &self.active_set_records_for_summary(),
+        );
+
         // Aggregate Set Telemetry Strip
         egui::Frame::NONE
             .fill(Color32::from_rgb(17, 24, 39))
@@ -2741,12 +2817,36 @@ impl GenomeVaultApp {
                     ui.separator();
                     ui.label(format!("Cached Residues: {}", report.total_cached_residues));
                     ui.separator();
-                    ui.label(format!("Span: {}..{}", report.min_len, report.max_len));
-                    if let Some(mean_gc) = report.mean_gc_percent {
+                    ui.label(format!(
+                        "Span: {}..{} (Med {:.0}, N50 {})",
+                        set_summary.min_length,
+                        set_summary.max_length,
+                        set_summary.median_length,
+                        set_summary.n50_length
+                    ));
+                    if let Some(mean_gc) = set_summary.gc_mean_percent {
                         ui.separator();
+                        let gc_min = set_summary.gc_min_percent.unwrap_or(mean_gc);
+                        let gc_max = set_summary.gc_max_percent.unwrap_or(mean_gc);
                         ui.label(
-                            egui::RichText::new(format!("Mean GC: {:.1}%", mean_gc))
-                                .color(Color32::from_rgb(56, 189, 248)),
+                            egui::RichText::new(format!(
+                                "GC: {:.1}% ({:.1}–{:.1}%)",
+                                mean_gc, gc_min, gc_max
+                            ))
+                            .color(Color32::from_rgb(56, 189, 248)),
+                        );
+                    }
+                    if !set_summary.codon_table_summary.is_empty() {
+                        ui.separator();
+                        let tables: Vec<String> = set_summary
+                            .codon_table_summary
+                            .iter()
+                            .map(|(k, v)| format!("{k}: {v}"))
+                            .collect();
+                        ui.label(
+                            egui::RichText::new(format!("Codon Tables: {}", tables.join(" | ")))
+                                .small()
+                                .color(Color32::from_rgb(148, 163, 184)),
                         );
                     }
                     ui.separator();
@@ -4004,4 +4104,361 @@ impl GenomeVaultApp {
             }
         }
     }
+
+    fn active_set_records_for_summary(&self) -> Vec<VaultRecord> {
+        if let Some(ref sname) = self.active_set_filter {
+            self.vault.get_records_in_set(sname).unwrap_or_default()
+        } else {
+            self.cached_records.clone()
+        }
+    }
+
+    fn export_active_set_summary(&mut self, as_json: bool) {
+        let set_name = self
+            .active_set_filter
+            .clone()
+            .unwrap_or_else(|| String::from("All Cached Records"));
+        let records = self.active_set_records_for_summary();
+        let summary = compute_set_genomic_summary(&set_name, &records);
+        let stem = sanitize_set_filename(self.active_set_filter.as_deref())
+            .trim_end_matches(".fasta")
+            .to_string();
+        if as_json {
+            let path = format!("{stem}_summary.json");
+            match format_set_summary_json(&summary)
+                .and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
+            {
+                Ok(()) => {
+                    self.status_toast = format!(
+                        "Exported Set Genomic Summary JSON ({} seqs, N50={}) -> ./{}",
+                        summary.sequence_count, summary.n50_length, path
+                    );
+                }
+                Err(e) => self.status_toast = format!("Summary JSON export error: {e}"),
+            }
+        } else {
+            let path = format!("{stem}_summary.csv");
+            let csv = format_set_summary_csv(&summary);
+            match std::fs::write(&path, csv) {
+                Ok(()) => {
+                    self.status_toast = format!(
+                        "Exported Set Genomic Summary CSV ({} seqs, N50={}) -> ./{}",
+                        summary.sequence_count, summary.n50_length, path
+                    );
+                }
+                Err(e) => self.status_toast = format!("Summary CSV export error: {e}"),
+            }
+        }
+    }
+
+    fn filtered_palette_items(&self) -> Vec<VaultPaletteItem> {
+        let mut items: Vec<VaultPaletteItem> = Vec::new();
+        for (idx, gate) in NcbiDataType::ALL.iter().enumerate() {
+            items.push(VaultPaletteItem {
+                category: String::from("Gate"),
+                label: format!("Switch to Gate {}: {}", idx + 1, gate.label()),
+                hotkey: format!("{}", idx + 1),
+                keywords: format!("gate {} {} {}", idx + 1, gate.label(), gate.viewer_name()),
+                action: VaultPaletteAction::SelectGate(*gate),
+            });
+        }
+        items.push(VaultPaletteItem {
+            category: String::from("View"),
+            label: String::from("Toggle Set Multi-FASTA / Record Viewer"),
+            hotkey: String::from("M"),
+            keywords: String::from("view multifasta set record viewer toggle"),
+            action: VaultPaletteAction::ToggleSetView,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("View"),
+            label: String::from("Reset Viewer Zoom & Camera"),
+            hotkey: String::from("0"),
+            keywords: String::from("reset zoom pan circular camera"),
+            action: VaultPaletteAction::ResetZoom,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Export"),
+            label: String::from("Export Format: FASTA Region Slice"),
+            hotkey: String::new(),
+            keywords: String::from("export format fasta slice"),
+            action: VaultPaletteAction::SetExportFormat(ExportFormat::Fasta),
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Export"),
+            label: String::from("Export Format: GenBank Feature Slice"),
+            hotkey: String::new(),
+            keywords: String::from("export format genbank gbk slice"),
+            action: VaultPaletteAction::SetExportFormat(ExportFormat::GenBankSlice),
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Export"),
+            label: String::from("Export Format: GFF3 Annotation Slice"),
+            hotkey: String::new(),
+            keywords: String::from("export format gff3 slice"),
+            action: VaultPaletteAction::SetExportFormat(ExportFormat::Gff3),
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Export"),
+            label: String::from("Export Set Genomic Summary (CSV)"),
+            hotkey: String::new(),
+            keywords: String::from("export set summary csv n50 gc median codon"),
+            action: VaultPaletteAction::ExportSetSummaryCsv,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Export"),
+            label: String::from("Export Set Genomic Summary (JSON)"),
+            hotkey: String::new(),
+            keywords: String::from("export set summary json n50 gc median codon"),
+            action: VaultPaletteAction::ExportSetSummaryJson,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Set"),
+            label: String::from("Filter Set: All Cached Records"),
+            hotkey: String::new(),
+            keywords: String::from("set all cached records filter"),
+            action: VaultPaletteAction::SelectSet(None),
+        });
+        for s in &self.sets {
+            items.push(VaultPaletteItem {
+                category: String::from("Set"),
+                label: format!("Open Set: {} ({} records)", s.name, s.member_accessions.len()),
+                hotkey: String::new(),
+                keywords: format!("set {} {}", s.name, s.query_origin),
+                action: VaultPaletteAction::SelectSet(Some(s.name.clone())),
+            });
+        }
+        for rec in &self.cached_records {
+            items.push(VaultPaletteItem {
+                category: String::from("Record"),
+                label: format!("Jump to {} — {} ({})", rec.accession, rec.organism, rec.data_type.label()),
+                hotkey: String::new(),
+                keywords: format!("{} {} {} {}", rec.accession, rec.organism, rec.title, rec.data_type.label()),
+                action: VaultPaletteAction::SelectRecord(rec.accession.clone()),
+            });
+        }
+        items.push(VaultPaletteItem {
+            category: String::from("Dialog"),
+            label: String::from("Open Upload / Paste Accession List"),
+            hotkey: String::new(),
+            keywords: String::from("upload paste accession list batch"),
+            action: VaultPaletteAction::OpenAccessionModal,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Dialog"),
+            label: String::from("Open Settings / NCBI API Key"),
+            hotkey: String::new(),
+            keywords: String::from("settings api key ncbi"),
+            action: VaultPaletteAction::OpenSettings,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Help"),
+            label: String::from("Toggle About GenBankVault"),
+            hotkey: String::from("F1"),
+            keywords: String::from("about help license version"),
+            action: VaultPaletteAction::ToggleAbout,
+        });
+
+        let mut scored: Vec<(i32, usize, VaultPaletteItem)> = items
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                vault_fuzzy_score(&self.command_palette_query, &item.label, &item.keywords)
+                    .map(|sc| (sc, idx, item))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    fn execute_palette_action(&mut self, action: VaultPaletteAction) {
+        match action {
+            VaultPaletteAction::SelectGate(gate) => {
+                self.active_gate = gate;
+                self.central_view_mode = CentralViewMode::RecordViewer;
+                if let Some(rec) = self
+                    .cached_records
+                    .iter()
+                    .find(|r| r.data_type == gate)
+                    .cloned()
+                {
+                    self.select_record(rec);
+                }
+            }
+            VaultPaletteAction::ToggleSetView => {
+                self.central_view_mode = match self.central_view_mode {
+                    CentralViewMode::RecordViewer => {
+                        self.multifasta_dirty = true;
+                        CentralViewMode::SetMultiFasta
+                    }
+                    CentralViewMode::SetMultiFasta => CentralViewMode::RecordViewer,
+                };
+            }
+            VaultPaletteAction::ResetZoom => {
+                self.zoom = 1.0;
+                self.pan_norm = 0.5;
+                self.circular_angle_rad = -std::f32::consts::FRAC_PI_2;
+            }
+            VaultPaletteAction::SetExportFormat(fmt) => {
+                self.export_format = fmt;
+                self.central_view_mode = CentralViewMode::RecordViewer;
+                self.refresh_export_preview();
+            }
+            VaultPaletteAction::ExportSetSummaryCsv => {
+                self.central_view_mode = CentralViewMode::SetMultiFasta;
+                self.export_active_set_summary(false);
+            }
+            VaultPaletteAction::ExportSetSummaryJson => {
+                self.central_view_mode = CentralViewMode::SetMultiFasta;
+                self.export_active_set_summary(true);
+            }
+            VaultPaletteAction::SelectSet(set_opt) => {
+                self.set_active_set_filter(set_opt);
+                self.central_view_mode = CentralViewMode::SetMultiFasta;
+            }
+            VaultPaletteAction::SelectRecord(acc) => {
+                if let Some(rec) = self
+                    .cached_records
+                    .iter()
+                    .find(|r| r.accession == acc)
+                    .cloned()
+                {
+                    self.select_record(rec);
+                    self.central_view_mode = CentralViewMode::RecordViewer;
+                }
+            }
+            VaultPaletteAction::OpenAccessionModal => {
+                self.show_accession_upload_modal = true;
+            }
+            VaultPaletteAction::OpenSettings => {
+                self.show_settings_modal = true;
+            }
+            VaultPaletteAction::ToggleAbout => {
+                self.show_about_window = !self.show_about_window;
+            }
+        }
+    }
+
+    fn render_command_palette_modal(&mut self, ctx: &egui::Context) {
+        let mut chosen: Option<VaultPaletteAction> = None;
+        let matches = self.filtered_palette_items();
+        if !matches.is_empty() && self.command_palette_selected >= matches.len() {
+            self.command_palette_selected = 0;
+        }
+        egui::Window::new("Command Palette (Ctrl+K)")
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(560.0, 380.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 64.0))
+            .show(ctx, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.command_palette_query)
+                        .hint_text("Jump to gate (1-5), cached record, Set, or export format...")
+                        .desired_width(f32::INFINITY),
+                );
+                if self.focus_command_palette {
+                    edit.request_focus();
+                    self.focus_command_palette = false;
+                }
+                if edit.changed() {
+                    self.command_palette_selected = 0;
+                }
+                ui.label(
+                    egui::RichText::new("Up/Down: navigate • Enter: run • Esc: close")
+                        .monospace()
+                        .size(10.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        if matches.is_empty() {
+                            ui.label("No matching gates, records, sets, or commands.");
+                        } else {
+                            for (idx, item) in matches.iter().enumerate() {
+                                let selected = idx == self.command_palette_selected;
+                                let row = if item.hotkey.is_empty() {
+                                    format!("[{:<6}] {}", item.category, item.label)
+                                } else {
+                                    format!("[{:<6}] {}   ({})", item.category, item.label, item.hotkey)
+                                };
+                                let resp = ui.selectable_label(
+                                    selected,
+                                    egui::RichText::new(row).monospace().size(11.5),
+                                );
+                                if resp.hovered() {
+                                    self.command_palette_selected = idx;
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(item.action.clone());
+                                }
+                            }
+                        }
+                    });
+            });
+        if let Some(action) = chosen {
+            self.show_command_palette = false;
+            self.execute_palette_action(action);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VaultPaletteAction {
+    SelectGate(NcbiDataType),
+    ToggleSetView,
+    ResetZoom,
+    SetExportFormat(ExportFormat),
+    ExportSetSummaryCsv,
+    ExportSetSummaryJson,
+    SelectSet(Option<String>),
+    SelectRecord(String),
+    OpenAccessionModal,
+    OpenSettings,
+    ToggleAbout,
+}
+
+#[derive(Debug, Clone)]
+struct VaultPaletteItem {
+    category: String,
+    label: String,
+    hotkey: String,
+    keywords: String,
+    action: VaultPaletteAction,
+}
+
+fn vault_fuzzy_score(query: &str, label: &str, keywords: &str) -> Option<i32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(1000);
+    }
+    let hay = format!("{} {}", label, keywords).to_ascii_lowercase();
+    if let Some(pos) = label.to_ascii_lowercase().find(&q) {
+        return Some(800 - (pos as i32) * 2);
+    }
+    if let Some(pos) = hay.find(&q) {
+        return Some(500 - (pos as i32));
+    }
+    let mut score = 200_i32;
+    let mut hay_iter = hay.chars();
+    let mut consecutive = 0_i32;
+    for qch in q.chars() {
+        if qch.is_whitespace() {
+            continue;
+        }
+        let mut matched = false;
+        for hch in hay_iter.by_ref() {
+            if hch == qch {
+                score += 12 + consecutive * 6;
+                consecutive += 1;
+                matched = true;
+                break;
+            }
+            consecutive = 0;
+        }
+        if !matched {
+            return None;
+        }
+    }
+    Some(score)
 }

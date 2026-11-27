@@ -15,7 +15,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::exporter::{build_multifasta_report, MultiFastaOptions, MultiFastaReport};
+use crate::exporter::{
+    build_multifasta_report, compute_set_genomic_summary, MultiFastaOptions, MultiFastaReport,
+    SetGenomicSummary,
+};
 use crate::models::{
     ExportedRegionSlice, NcbiDataType, OfflineVaultBundle, ParsedAccessionEntry, RecordSet,
     SyncQueueJob, VaultRecord,
@@ -298,6 +301,15 @@ impl SqliteGenomeVault {
     pub fn export_set_multifasta(&self, set_name: &str) -> Result<String, String> {
         let report = self.build_set_multifasta_report(set_name, &MultiFastaOptions::default())?;
         Ok(report.combined_fasta)
+    }
+
+    /// Computes Set-wide comparative genomic summary metrics for a named `RecordSet`.
+    pub fn build_set_genomic_summary(&self, set_name: &str) -> Result<SetGenomicSummary, String> {
+        let records = self.get_records_in_set(set_name)?;
+        if records.is_empty() {
+            return Err(format!("Set '{}' contains no locally cached records.", set_name));
+        }
+        Ok(compute_set_genomic_summary(set_name, &records))
     }
 
     /// Batch downloads (or resolves from cache / queues offline) multiple selected accessions directly into a named `RecordSet`.

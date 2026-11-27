@@ -18,7 +18,8 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ncbi_genome_vault::exporter::{
-    export_region, MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
+    export_region, format_set_summary_csv, format_set_summary_json, MultiFastaAlphabetFilter,
+    MultiFastaHeaderStyle, MultiFastaOptions,
 };
 use ncbi_genome_vault::gui::GenomeVaultApp;
 use ncbi_genome_vault::icon::app_egui_icon;
@@ -125,12 +126,21 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         offline: bool,
     },
-    /// List saved Sets or export an entire Set as a multi-record FASTA file
+    /// List saved Sets, export an entire Set as multi-FASTA, or export Set-wide comparative genomic summary metrics (CSV/JSON)
     Sets {
         #[arg(long)]
         export_fasta: Option<String>,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Compute Set-wide comparative genomic summary metrics (min/median/max, N50, GC%, codon tables) for `--summary <SET_NAME>`
+        #[arg(long)]
+        summary: Option<String>,
+        /// Optional JSON output path for `--summary`
+        #[arg(long)]
+        summary_json: Option<PathBuf>,
+        /// Optional CSV output path for `--summary`
+        #[arg(long)]
+        summary_csv: Option<PathBuf>,
         /// FASTA sequence line wrap width (`0` outputs single unwrapped sequence lines)
         #[arg(long, default_value_t = 70)]
         wrap: usize,
@@ -331,11 +341,32 @@ fn main() -> anyhow::Result<()> {
         Commands::Sets {
             export_fasta,
             output,
+            summary,
+            summary_json,
+            summary_csv,
             wrap,
             header_style,
             alphabet,
         } => {
-            if let Some(set_name) = export_fasta {
+            if let Some(set_name) = summary {
+                let sum = vault
+                    .build_set_genomic_summary(&set_name)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let json_txt =
+                    format_set_summary_json(&sum).map_err(|e| anyhow::anyhow!(e))?;
+                let csv_txt = format_set_summary_csv(&sum);
+                if let Some(ref jp) = summary_json {
+                    std::fs::write(jp, &json_txt)?;
+                    println!("Saved Set Genomic Summary JSON -> {:?}", jp);
+                }
+                if let Some(ref cp) = summary_csv {
+                    std::fs::write(cp, &csv_txt)?;
+                    println!("Saved Set Genomic Summary CSV -> {:?}", cp);
+                }
+                if summary_json.is_none() && summary_csv.is_none() {
+                    println!("{}", json_txt);
+                }
+            } else if let Some(set_name) = export_fasta {
                 let parsed_header = match header_style.trim().to_ascii_lowercase().as_str() {
                     "compact" => MultiFastaHeaderStyle::Compact,
                     "accession" | "accession-only" | "accession_only" => {

@@ -18,6 +18,9 @@
 use crate::models::{
     AnnotationFeature, ExportFormat, ExportedRegionSlice, NcbiDataType, Strand, VaultRecord,
 };
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Reverse-complements a DNA/RNA sequence (preserving IUPAC ambiguity codes).
 pub fn reverse_complement(seq: &str) -> String {
@@ -713,4 +716,266 @@ fn remap_feature_for_slice(
     } else {
         (merged, feat.strand)
     }
+}
+
+/// Per-record comparative genomic summary entry inside a [`SetGenomicSummary`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRecordSummaryRow {
+    pub accession: String,
+    pub data_type: String,
+    pub organism: String,
+    pub length: u64,
+    pub cached_len: usize,
+    pub topology_circular: bool,
+    pub gc_percent: Option<f64>,
+    pub codon_table: String,
+    pub annotation_count: usize,
+}
+
+/// Set-wide comparative genomic summary metrics across a curated `RecordSet`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetGenomicSummary {
+    pub schema_version: String,
+    pub set_name: String,
+    pub sequence_count: usize,
+    pub nucleotide_count: usize,
+    pub protein_count: usize,
+    pub circular_count: usize,
+    pub total_reported_length: u64,
+    pub total_cached_length: usize,
+    pub min_length: u64,
+    pub median_length: f64,
+    pub max_length: u64,
+    pub n50_length: u64,
+    pub gc_min_percent: Option<f64>,
+    pub gc_mean_percent: Option<f64>,
+    pub gc_max_percent: Option<f64>,
+    pub codon_table_summary: BTreeMap<String, usize>,
+    pub records: Vec<SetRecordSummaryRow>,
+}
+
+/// Infers the NCBI genetic code / codon table label for a `VaultRecord`.
+pub fn infer_record_codon_table(rec: &VaultRecord) -> String {
+    if rec.data_type.is_amino_acid() {
+        return String::from("Protein (N/A)");
+    }
+    for ann in &rec.annotations {
+        for (k, v) in &ann.qualifiers {
+            if k.eq_ignore_ascii_case("transl_table") {
+                let code = v.trim();
+                return match code {
+                    "1" => String::from("Table 1 (Standard)"),
+                    "2" => String::from("Table 2 (Vertebrate Mitochondrial)"),
+                    "4" => String::from("Table 4 (Mold/Protozoan Mitochondrial)"),
+                    "5" => String::from("Table 5 (Invertebrate Mitochondrial)"),
+                    "11" => String::from("Table 11 (Bacterial/Archaeal/Plastid)"),
+                    other => format!("Table {other}"),
+                };
+            }
+        }
+    }
+    let lower_title = rec.title.to_ascii_lowercase();
+    let lower_org = rec.organism.to_ascii_lowercase();
+    if lower_title.contains("mitochond") || rec.accession.starts_with("NC_012920") {
+        String::from("Table 2 (Vertebrate Mitochondrial)")
+    } else if rec.data_type == NcbiDataType::CircularGenome
+        || lower_org.contains("methano")
+        || lower_org.contains("halo")
+        || lower_org.contains("bacteria")
+        || lower_org.contains("escherichia")
+    {
+        String::from("Table 11 (Bacterial/Archaeal/Plastid)")
+    } else {
+        String::from("Table 1 (Standard)")
+    }
+}
+
+/// Computes Set-wide comparative genomic metrics (sequence count, min/median/max length,
+/// N50, GC% min/mean/max, and codon-table distribution) over `records`.
+pub fn compute_set_genomic_summary(set_name: &str, records: &[VaultRecord]) -> SetGenomicSummary {
+    let mut lengths: Vec<u64> = Vec::with_capacity(records.len());
+    let mut gc_values: Vec<f64> = Vec::new();
+    let mut codon_table_summary: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rows = Vec::with_capacity(records.len());
+
+    let mut nucleotide_count = 0usize;
+    let mut protein_count = 0usize;
+    let mut circular_count = 0usize;
+    let mut total_reported_length = 0u64;
+    let mut total_cached_length = 0usize;
+
+    for rec in records {
+        let eff_len = rec.length.max(rec.sequence.len() as u64);
+        lengths.push(eff_len);
+        total_reported_length = total_reported_length.saturating_add(eff_len);
+        total_cached_length = total_cached_length.saturating_add(rec.sequence.len());
+        if rec.topology_circular {
+            circular_count += 1;
+        }
+        let codon_table = infer_record_codon_table(rec);
+        *codon_table_summary.entry(codon_table.clone()).or_insert(0) += 1;
+
+        let gc_pct = if rec.data_type.is_amino_acid() {
+            protein_count += 1;
+            None
+        } else {
+            nucleotide_count += 1;
+            let mut gc = 0usize;
+            let mut atgc = 0usize;
+            for b in rec.sequence.bytes() {
+                match b.to_ascii_uppercase() {
+                    b'G' | b'C' => {
+                        gc += 1;
+                        atgc += 1;
+                    }
+                    b'A' | b'T' | b'U' => {
+                        atgc += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if atgc > 0 {
+                let pct = (gc as f64 / atgc as f64) * 100.0;
+                gc_values.push(pct);
+                Some(pct)
+            } else {
+                None
+            }
+        };
+
+        rows.push(SetRecordSummaryRow {
+            accession: rec.accession.clone(),
+            data_type: rec.data_type.label().to_string(),
+            organism: rec.organism.clone(),
+            length: eff_len,
+            cached_len: rec.sequence.len(),
+            topology_circular: rec.topology_circular,
+            gc_percent: gc_pct,
+            codon_table,
+            annotation_count: rec.annotations.len(),
+        });
+    }
+
+    lengths.sort_unstable();
+    let min_length = lengths.first().copied().unwrap_or(0);
+    let max_length = lengths.last().copied().unwrap_or(0);
+    let median_length = if lengths.is_empty() {
+        0.0
+    } else if lengths.len() % 2 == 1 {
+        lengths[lengths.len() / 2] as f64
+    } else {
+        let mid = lengths.len() / 2;
+        (lengths[mid - 1] as f64 + lengths[mid] as f64) * 0.5
+    };
+
+    let n50_length = if lengths.is_empty() || total_reported_length == 0 {
+        0
+    } else {
+        let half = total_reported_length.div_ceil(2);
+        let mut acc = 0u64;
+        let mut n50 = max_length;
+        for &len in lengths.iter().rev() {
+            acc = acc.saturating_add(len);
+            if acc >= half {
+                n50 = len;
+                break;
+            }
+        }
+        n50
+    };
+
+    let (gc_min_percent, gc_mean_percent, gc_max_percent) = if gc_values.is_empty() {
+        (None, None, None)
+    } else {
+        let mn = gc_values.iter().copied().fold(f64::INFINITY, f64::min);
+        let mx = gc_values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean = gc_values.iter().sum::<f64>() / (gc_values.len() as f64);
+        (Some(mn), Some(mean), Some(mx))
+    };
+
+    SetGenomicSummary {
+        schema_version: String::from("genbank-vault-set-summary/v1"),
+        set_name: set_name.to_string(),
+        sequence_count: records.len(),
+        nucleotide_count,
+        protein_count,
+        circular_count,
+        total_reported_length,
+        total_cached_length,
+        min_length,
+        median_length,
+        max_length,
+        n50_length,
+        gc_min_percent,
+        gc_mean_percent,
+        gc_max_percent,
+        codon_table_summary,
+        records: rows,
+    }
+}
+
+/// Formats [`SetGenomicSummary`] as deterministic pretty-printed JSON.
+pub fn format_set_summary_json(summary: &SetGenomicSummary) -> Result<String, String> {
+    serde_json::to_string_pretty(summary)
+        .map_err(|e| format!("Failed serializing set summary JSON: {e}"))
+}
+
+fn csv_escape_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Formats [`SetGenomicSummary`] as an RFC-4180 CSV ledger with aggregate summary row + per-record rows.
+pub fn format_set_summary_csv(summary: &SetGenomicSummary) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(
+        "row_kind,set_name,accession,data_type,organism,length,cached_len,circular,gc_percent,min_len,median_len,max_len,n50_len,codon_table,annotations\n",
+    );
+    let fmt_gc = |g: Option<f64>| g.map(|v| format!("{v:.3}")).unwrap_or_default();
+    let codon_joined: String = summary
+        .codon_table_summary
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let _ = writeln!(
+        out,
+        "SET_SUMMARY,{},ALL_RECORDS,Mixed,{},{},{},{},{},{},{:.1},{},{},{},{}",
+        csv_escape_field(&summary.set_name),
+        summary.sequence_count,
+        summary.total_reported_length,
+        summary.total_cached_length,
+        summary.circular_count,
+        fmt_gc(summary.gc_mean_percent),
+        summary.min_length,
+        summary.median_length,
+        summary.max_length,
+        summary.n50_length,
+        csv_escape_field(&codon_joined),
+        summary
+            .records
+            .iter()
+            .map(|r| r.annotation_count)
+            .sum::<usize>()
+    );
+    for r in &summary.records {
+        let _ = writeln!(
+            out,
+            "RECORD,{},{},{},{},{},{},{},{},,,,,{},{}",
+            csv_escape_field(&summary.set_name),
+            csv_escape_field(&r.accession),
+            csv_escape_field(&r.data_type),
+            csv_escape_field(&r.organism),
+            r.length,
+            r.cached_len,
+            r.topology_circular,
+            fmt_gc(r.gc_percent),
+            csv_escape_field(&r.codon_table),
+            r.annotation_count
+        );
+    }
+    out
 }
