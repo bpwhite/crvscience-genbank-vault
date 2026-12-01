@@ -16,8 +16,9 @@
 #![forbid(unsafe_code)]
 
 use ncbi_genome_vault::exporter::{
-    build_multifasta_report, compute_set_genomic_summary, export_region, format_set_summary_csv,
-    format_set_summary_json, infer_record_codon_table, wrap_fasta_sequence,
+    build_multifasta_report, compute_set_genomic_summary, compute_set_kmer_audit, export_region,
+    format_set_kmer_audit_csv, format_set_kmer_audit_json, format_set_summary_csv,
+    format_set_summary_json, infer_record_codon_table, scan_six_frame_orfs, wrap_fasta_sequence,
     MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
 };
 use ncbi_genome_vault::gui::GenomeVaultApp;
@@ -704,5 +705,125 @@ fn test_offline_vault_bundle_export_and_reimport_roundtrip() {
     let v2 = SqliteGenomeVault::open_in_memory().expect("v2");
     let imported = v2.import_bundle(&bundle).expect("import bundle");
     assert_eq!(imported, bundle.records.len());
+}
+
+#[test]
+fn test_six_frame_orf_scanner_handles_forward_reverse_and_mito_table2() {
+    // 25-codon forward ORF in Table 1: ATG + 24x GCT (Ala) + TAA
+    let mut seq = String::from("CCCATG");
+    for _ in 0..24 {
+        seq.push_str("GCT");
+    }
+    seq.push_str("TAA");
+    let orfs = scan_six_frame_orfs(&seq, GeneticCode::Standard, 20);
+    assert!(!orfs.is_empty());
+    let top = &orfs[0];
+    assert_eq!(top.frame, 1);
+    assert_eq!(top.strand, Strand::Forward);
+    assert_eq!(top.aa_length, 25);
+    assert_eq!(top.start_bp, 4);
+    assert_eq!(top.end_bp, 81);
+    assert_eq!(top.stop_codon.as_deref(), Some("TAA"));
+
+    // Table 2 Vertebrate Mitochondrial: ATA starts Met, TGA is Trp (not stop!), AGA is stop!
+    let mut mito_seq = String::from("ATA");
+    for _ in 0..21 {
+        mito_seq.push_str("TGA"); // 21 Trp codons in Table 2
+    }
+    mito_seq.push_str("AGA"); // Stop in Table 2
+    let mito_orfs = scan_six_frame_orfs(&mito_seq, GeneticCode::VertebrateMitochondrial, 20);
+    assert!(!mito_orfs.is_empty());
+    assert_eq!(mito_orfs[0].aa_length, 22);
+    assert_eq!(mito_orfs[0].start_codon, "ATA");
+    assert_eq!(mito_orfs[0].stop_codon.as_deref(), Some("AGA"));
+}
+
+#[test]
+fn test_set_kmer_audit_flags_identical_and_separates_diverged_sequences() {
+    let cat = build_verified_seed_catalog();
+    let mut cox1 = cat
+        .iter()
+        .find(|r| r.accession == "NC_012920.1_COX1")
+        .expect("COX1")
+        .clone();
+    let mut cox1_dup = cox1.clone();
+    cox1_dup.accession = "NC_012920.1_COX1_DUP".to_string();
+    let mut diverged = cox1.clone();
+    diverged.accession = "SYNTH_DIV_01".to_string();
+    // Deterministic high-GC synthetic sequence distinct from COX1
+    diverged.sequence = "GCGCGTACGTACGCGTACGTAGCTAGCTGCGCGTACGT".repeat(40);
+    diverged.length = diverged.sequence.len() as u64;
+    cox1.sequence = cox1.sequence.clone();
+
+    let audit = compute_set_kmer_audit("COX1 QC", &[cox1, cox1_dup, diverged], 11, 0.90);
+    assert_eq!(audit.record_count, 3);
+    assert_eq!(audit.pair_count, 3);
+    assert_eq!(audit.near_duplicate_pairs, 1);
+    assert!((audit.pairs[0].jaccard_similarity - 1.0).abs() < 1e-9);
+    assert!(audit.pairs[0].near_duplicate_flag);
+    assert!(audit.pairs[1].jaccard_similarity < 0.25);
+
+    let json = format_set_kmer_audit_json(&audit).expect("json");
+    assert!(json.contains("\"schema_version\": \"genbank-vault-kmer-orf-audit/v1\""));
+    let csv = format_set_kmer_audit_csv(&audit);
+    assert!(csv.contains("RECORD_PROFILE"));
+    assert!(csv.contains("PAIR_SIMILARITY"));
+}
+
+#[test]
+fn test_sqlite_build_set_kmer_audit_on_seeded_cox1_set() {
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+    let audit = vault
+        .build_set_kmer_audit("Homo sapiens COX1", 11, 0.90)
+        .expect("kmer audit on seeded COX1 set");
+    assert!(!audit.records.is_empty());
+    assert_eq!(audit.set_name, "Homo sapiens COX1");
+}
+
+#[test]
+fn test_ctrl_k_opens_kmer_orf_audit_modal_headlessly() {
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+    let mut app = GenomeVaultApp::new(vault, None);
+    let ctx = egui::Context::default();
+    assert!(!app.show_kmer_audit_modal);
+
+    // Open Ctrl+K palette, type "kmer", and press Enter
+    let mut raw_open = egui::RawInput::default();
+    raw_open.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_open.modifiers = egui::Modifiers::CTRL;
+    raw_open.events.push(egui::Event::Key {
+        key: egui::Key::K,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL,
+    });
+    let _ = ctx.run(raw_open, |c| app.ui_step(c));
+    assert!(app.show_command_palette);
+
+    let mut raw_text = egui::RawInput::default();
+    raw_text.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_text.events.push(egui::Event::Text("kmer".to_string()));
+    let _ = ctx.run(raw_text, |c| app.ui_step(c));
+
+    let mut raw_enter = egui::RawInput::default();
+    raw_enter.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_enter.events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw_enter, |c| app.ui_step(c));
+
+    assert!(!app.show_command_palette);
+    assert!(app.show_kmer_audit_modal);
 }
 

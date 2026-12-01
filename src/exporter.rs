@@ -18,8 +18,9 @@
 use crate::models::{
     AnnotationFeature, ExportFormat, ExportedRegionSlice, NcbiDataType, Strand, VaultRecord,
 };
+use crate::parsers::{translate_dna_frame_with_table, GeneticCode};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Reverse-complements a DNA/RNA sequence (preserving IUPAC ambiguity codes).
@@ -975,6 +976,417 @@ pub fn format_set_summary_csv(summary: &SetGenomicSummary) -> String {
             fmt_gc(r.gc_percent),
             csv_escape_field(&r.codon_table),
             r.annotation_count
+        );
+    }
+    out
+}
+
+/// Candidate open reading frame detected across all 6 reading frames (`+1..+3`, `-1..-3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrfCandidate {
+    pub frame: i8,
+    pub strand: Strand,
+    pub start_bp: u64,
+    pub end_bp: u64,
+    pub length_nt: usize,
+    pub aa_length: usize,
+    pub start_codon: String,
+    pub stop_codon: Option<String>,
+}
+
+fn is_start_codon(codon: &str, code: GeneticCode) -> bool {
+    match code {
+        GeneticCode::Standard => codon == "ATG",
+        GeneticCode::VertebrateMitochondrial => matches!(codon, "ATG" | "ATA"),
+    }
+}
+
+fn scan_strand_orfs(
+    seq: &str,
+    orig_len: usize,
+    reverse_strand: bool,
+    code: GeneticCode,
+    min_aa_len: usize,
+    out: &mut Vec<OrfCandidate>,
+) {
+    let bytes = seq.as_bytes();
+    let len = bytes.len();
+    for offset in 0..3_usize {
+        if offset + 3 > len {
+            continue;
+        }
+        let aa_seq = translate_dna_frame_with_table(seq, offset, code);
+        let aa_chars: Vec<char> = aa_seq.chars().collect();
+        let mut active_start_codon_idx: Option<usize> = None;
+
+        for (c_idx, &aa) in aa_chars.iter().enumerate() {
+            let nt_pos = offset + c_idx * 3;
+            let codon_bytes = &bytes[nt_pos..nt_pos + 3];
+            let codon = std::str::from_utf8(codon_bytes).unwrap_or("");
+            if active_start_codon_idx.is_none() && is_start_codon(codon, code) {
+                active_start_codon_idx = Some(c_idx);
+            } else if aa == '*' {
+                if let Some(start_c) = active_start_codon_idx.take() {
+                    let aa_len = c_idx.saturating_sub(start_c);
+                    if aa_len >= min_aa_len {
+                        let local_s = offset + start_c * 3;
+                        let local_e = nt_pos + 3; // 1-based inclusive end in oriented strand
+                        let (start_bp, end_bp) = if reverse_strand {
+                            let gs = orig_len.saturating_sub(local_e).saturating_add(1) as u64;
+                            let ge = orig_len.saturating_sub(local_s) as u64;
+                            (gs, ge)
+                        } else {
+                            ((local_s + 1) as u64, local_e as u64)
+                        };
+                        let start_codon = std::str::from_utf8(&bytes[local_s..local_s + 3])
+                            .unwrap_or("ATG")
+                            .to_string();
+                        out.push(OrfCandidate {
+                            frame: if reverse_strand {
+                                -((offset as i8) + 1)
+                            } else {
+                                (offset as i8) + 1
+                            },
+                            strand: if reverse_strand {
+                                Strand::Reverse
+                            } else {
+                                Strand::Forward
+                            },
+                            start_bp,
+                            end_bp,
+                            length_nt: local_e - local_s,
+                            aa_length: aa_len,
+                            start_codon,
+                            stop_codon: Some(codon.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Handle unclosed terminal ORF if long enough (partial 3' CDS)
+        if let Some(start_c) = active_start_codon_idx {
+            let aa_len = aa_chars.len().saturating_sub(start_c);
+            if aa_len >= min_aa_len {
+                let local_s = offset + start_c * 3;
+                let local_e = offset + aa_chars.len() * 3;
+                let (start_bp, end_bp) = if reverse_strand {
+                    let gs = orig_len.saturating_sub(local_e).saturating_add(1) as u64;
+                    let ge = orig_len.saturating_sub(local_s) as u64;
+                    (gs, ge)
+                } else {
+                    ((local_s + 1) as u64, local_e as u64)
+                };
+                let start_codon = std::str::from_utf8(&bytes[local_s..local_s + 3])
+                    .unwrap_or("ATG")
+                    .to_string();
+                out.push(OrfCandidate {
+                    frame: if reverse_strand {
+                        -((offset as i8) + 1)
+                    } else {
+                        (offset as i8) + 1
+                    },
+                    strand: if reverse_strand {
+                        Strand::Reverse
+                    } else {
+                        Strand::Forward
+                    },
+                    start_bp,
+                    end_bp,
+                    length_nt: local_e - local_s,
+                    aa_length: aa_len,
+                    start_codon,
+                    stop_codon: None,
+                });
+            }
+        }
+    }
+}
+
+/// Scans all 6 reading frames (`+1..+3`, `-1..-3`) of a nucleotide sequence for candidate ORFs
+/// with at least `min_aa_len` amino acids, sorted longest-first.
+pub fn scan_six_frame_orfs(
+    seq: &str,
+    code: GeneticCode,
+    min_aa_len: usize,
+) -> Vec<OrfCandidate> {
+    let clean: String = seq
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| {
+            let u = c.to_ascii_uppercase();
+            if u == 'U' { 'T' } else { u }
+        })
+        .collect();
+    if clean.len() < 9 {
+        return Vec::new();
+    }
+    let min_aa = min_aa_len.max(1);
+    let mut out = Vec::new();
+    scan_strand_orfs(&clean, clean.len(), false, code, min_aa, &mut out);
+    let rev = reverse_complement(&clean);
+    scan_strand_orfs(&rev, clean.len(), true, code, min_aa, &mut out);
+    out.sort_by(|a, b| {
+        b.aa_length
+            .cmp(&a.aa_length)
+            .then_with(|| a.start_bp.cmp(&b.start_bp))
+    });
+    out
+}
+
+fn genetic_code_for_record(rec: &VaultRecord) -> GeneticCode {
+    if infer_record_codon_table(rec).contains("Table 2") {
+        GeneticCode::VertebrateMitochondrial
+    } else {
+        GeneticCode::Standard
+    }
+}
+
+fn extract_distinct_kmer_hashes(seq: &str, k: usize, is_amino_acid: bool) -> BTreeSet<u64> {
+    let clean: Vec<u8> = seq
+        .bytes()
+        .filter(|b| b.is_ascii_alphabetic())
+        .map(|b| {
+            let u = b.to_ascii_uppercase();
+            if !is_amino_acid && u == b'U' { b'T' } else { u }
+        })
+        .collect();
+    let mut set = BTreeSet::new();
+    if k == 0 || clean.len() < k {
+        return set;
+    }
+    for win in clean.windows(k) {
+        if !is_amino_acid && !win.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+            continue;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in win {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        set.insert(h);
+    }
+    set
+}
+
+fn compute_gc_at_skew(seq: &str) -> (Option<f64>, Option<f64>) {
+    let mut a = 0_i64;
+    let mut t = 0_i64;
+    let mut g = 0_i64;
+    let mut c = 0_i64;
+    for b in seq.bytes() {
+        match b.to_ascii_uppercase() {
+            b'A' => a += 1,
+            b'T' | b'U' => t += 1,
+            b'G' => g += 1,
+            b'C' => c += 1,
+            _ => {}
+        }
+    }
+    let gc_skew = if g + c > 0 {
+        Some((g - c) as f64 / (g + c) as f64)
+    } else {
+        None
+    };
+    let at_skew = if a + t > 0 {
+        Some((a - t) as f64 / (a + t) as f64)
+    } else {
+        None
+    };
+    (gc_skew, at_skew)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetKmerRecordProfile {
+    pub accession: String,
+    pub data_type: String,
+    pub organism: String,
+    pub cached_len: usize,
+    pub distinct_kmers: usize,
+    pub gc_skew: Option<f64>,
+    pub at_skew: Option<f64>,
+    pub orf_count_ge_20aa: usize,
+    pub longest_orf_aa: Option<usize>,
+    pub longest_orf_frame: Option<i8>,
+    pub longest_orf_coords: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetKmerPair {
+    pub accession_a: String,
+    pub accession_b: String,
+    pub shared_kmers: usize,
+    pub jaccard_similarity: f64,
+    pub containment_max: f64,
+    pub near_duplicate_flag: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetKmerAudit {
+    pub schema_version: String,
+    pub set_name: String,
+    pub kmer_size: usize,
+    pub redundancy_threshold: f64,
+    pub record_count: usize,
+    pub pair_count: usize,
+    pub near_duplicate_pairs: usize,
+    pub records: Vec<SetKmerRecordProfile>,
+    pub pairs: Vec<SetKmerPair>,
+}
+
+/// Computes Set-wide `k`-mer Jaccard similarity, near-duplicate redundancy screening,
+/// GC/AT strand skews, and 6-frame ORF profiles across cached sequences in `records`.
+pub fn compute_set_kmer_audit(
+    set_name: &str,
+    records: &[VaultRecord],
+    k: usize,
+    redundancy_threshold: f64,
+) -> SetKmerAudit {
+    let k_clamped = k.clamp(3, 31);
+    let thresh = redundancy_threshold.clamp(0.0, 1.0);
+    let mut kmer_sets: Vec<(String, bool, BTreeSet<u64>)> = Vec::with_capacity(records.len());
+    let mut profiles = Vec::with_capacity(records.len());
+
+    for rec in records {
+        let is_aa = rec.data_type.is_amino_acid();
+        let effective_k = if is_aa { k_clamped.min(5) } else { k_clamped };
+        let kset = extract_distinct_kmer_hashes(&rec.sequence, effective_k, is_aa);
+        let (gc_skew, at_skew, orf_count, longest_aa, longest_frame, longest_coords) = if is_aa {
+            (None, None, 0, None, None, None)
+        } else {
+            let (gcs, ats) = compute_gc_at_skew(&rec.sequence);
+            let code = genetic_code_for_record(rec);
+            let orfs = scan_six_frame_orfs(&rec.sequence, code, 20);
+            let top = orfs.first().cloned();
+            (
+                gcs,
+                ats,
+                orfs.len(),
+                top.as_ref().map(|o| o.aa_length),
+                top.as_ref().map(|o| o.frame),
+                top.as_ref().map(|o| format!("{}..{}", o.start_bp, o.end_bp)),
+            )
+        };
+
+        profiles.push(SetKmerRecordProfile {
+            accession: rec.accession.clone(),
+            data_type: rec.data_type.label().to_string(),
+            organism: rec.organism.clone(),
+            cached_len: rec.sequence.len(),
+            distinct_kmers: kset.len(),
+            gc_skew,
+            at_skew,
+            orf_count_ge_20aa: orf_count,
+            longest_orf_aa: longest_aa,
+            longest_orf_frame: longest_frame,
+            longest_orf_coords: longest_coords,
+        });
+        kmer_sets.push((rec.accession.clone(), is_aa, kset));
+    }
+
+    let mut pairs = Vec::new();
+    let mut near_duplicate_pairs = 0_usize;
+    for i in 0..kmer_sets.len() {
+        for j in (i + 1)..kmer_sets.len() {
+            if kmer_sets[i].1 != kmer_sets[j].1 {
+                continue;
+            }
+            let a = &kmer_sets[i].2;
+            let b = &kmer_sets[j].2;
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            let shared = a.intersection(b).count();
+            let union = a.len() + b.len() - shared;
+            let jaccard = if union > 0 {
+                shared as f64 / union as f64
+            } else {
+                0.0
+            };
+            let min_sz = a.len().min(b.len());
+            let containment = if min_sz > 0 {
+                shared as f64 / min_sz as f64
+            } else {
+                0.0
+            };
+            let flagged = jaccard >= thresh;
+            if flagged {
+                near_duplicate_pairs += 1;
+            }
+            pairs.push(SetKmerPair {
+                accession_a: kmer_sets[i].0.clone(),
+                accession_b: kmer_sets[j].0.clone(),
+                shared_kmers: shared,
+                jaccard_similarity: (jaccard * 10000.0).round() / 10000.0,
+                containment_max: (containment * 10000.0).round() / 10000.0,
+                near_duplicate_flag: flagged,
+            });
+        }
+    }
+    pairs.sort_by(|x, y| {
+        y.jaccard_similarity
+            .partial_cmp(&x.jaccard_similarity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    SetKmerAudit {
+        schema_version: String::from("genbank-vault-kmer-orf-audit/v1"),
+        set_name: set_name.to_string(),
+        kmer_size: k_clamped,
+        redundancy_threshold: thresh,
+        record_count: records.len(),
+        pair_count: pairs.len(),
+        near_duplicate_pairs,
+        records: profiles,
+        pairs,
+    }
+}
+
+pub fn format_set_kmer_audit_json(audit: &SetKmerAudit) -> Result<String, String> {
+    serde_json::to_string_pretty(audit)
+        .map_err(|e| format!("Failed serializing k-mer/ORF audit JSON: {e}"))
+}
+
+pub fn format_set_kmer_audit_csv(audit: &SetKmerAudit) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(
+        "row_kind,set_name,accession_a,accession_b,kmer_size,distinct_or_shared,jaccard_or_gc_skew,containment_or_at_skew,longest_orf_aa,longest_orf_frame,longest_orf_coords,near_duplicate\n",
+    );
+    for r in &audit.records {
+        let gcs = r.gc_skew.map(|v| format!("{v:.4}")).unwrap_or_default();
+        let ats = r.at_skew.map(|v| format!("{v:.4}")).unwrap_or_default();
+        let laa = r.longest_orf_aa.map(|v| v.to_string()).unwrap_or_default();
+        let lfr = r
+            .longest_orf_frame
+            .map(|v| format!("{v:+}"))
+            .unwrap_or_default();
+        let lco = r.longest_orf_coords.as_deref().unwrap_or("");
+        let _ = writeln!(
+            out,
+            "RECORD_PROFILE,{},{},,{},{},{},{},{},{},{},",
+            csv_escape_field(&audit.set_name),
+            csv_escape_field(&r.accession),
+            audit.kmer_size,
+            r.distinct_kmers,
+            gcs,
+            ats,
+            laa,
+            lfr,
+            csv_escape_field(lco),
+        );
+    }
+    for p in &audit.pairs {
+        let _ = writeln!(
+            out,
+            "PAIR_SIMILARITY,{},{},{},{},{},{:.4},{:.4},,,,{}",
+            csv_escape_field(&audit.set_name),
+            csv_escape_field(&p.accession_a),
+            csv_escape_field(&p.accession_b),
+            audit.kmer_size,
+            p.shared_kmers,
+            p.jaccard_similarity,
+            p.containment_max,
+            p.near_duplicate_flag,
         );
     }
     out

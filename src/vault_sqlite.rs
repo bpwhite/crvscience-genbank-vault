@@ -16,8 +16,8 @@
 #![forbid(unsafe_code)]
 
 use crate::exporter::{
-    build_multifasta_report, compute_set_genomic_summary, MultiFastaOptions, MultiFastaReport,
-    SetGenomicSummary,
+    build_multifasta_report, compute_set_genomic_summary, compute_set_kmer_audit,
+    MultiFastaOptions, MultiFastaReport, SetGenomicSummary, SetKmerAudit,
 };
 use crate::models::{
     ExportedRegionSlice, NcbiDataType, OfflineVaultBundle, ParsedAccessionEntry, RecordSet,
@@ -310,6 +310,20 @@ impl SqliteGenomeVault {
             return Err(format!("Set '{}' contains no locally cached records.", set_name));
         }
         Ok(compute_set_genomic_summary(set_name, &records))
+    }
+
+    /// Computes Set-wide k-mer Jaccard similarity & 6-frame ORF audit for a named `RecordSet`.
+    pub fn build_set_kmer_audit(
+        &self,
+        set_name: &str,
+        k: usize,
+        redundancy_threshold: f64,
+    ) -> Result<SetKmerAudit, String> {
+        let records = self.get_records_in_set(set_name)?;
+        if records.is_empty() {
+            return Err(format!("Set '{}' contains no locally cached records.", set_name));
+        }
+        Ok(compute_set_kmer_audit(set_name, &records, k, redundancy_threshold))
     }
 
     /// Batch downloads (or resolves from cache / queues offline) multiple selected accessions directly into a named `RecordSet`.
