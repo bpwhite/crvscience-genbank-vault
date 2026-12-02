@@ -16,10 +16,11 @@
 #![forbid(unsafe_code)]
 
 use crate::exporter::{
-    build_multifasta_report, compute_set_genomic_summary, compute_set_kmer_audit, export_region,
+    build_multifasta_report, compute_set_codon_usage_audit, compute_set_genomic_summary,
+    compute_set_kmer_audit, export_region, format_set_codon_audit_csv, format_set_codon_audit_json,
     format_set_kmer_audit_csv, format_set_kmer_audit_json, format_set_summary_csv,
     format_set_summary_json, wrap_fasta_sequence, MultiFastaAlphabetFilter, MultiFastaHeaderStyle,
-    MultiFastaOptions, MultiFastaReport, SetKmerAudit,
+    MultiFastaOptions, MultiFastaReport, SetCodonUsageAudit, SetKmerAudit,
 };
 use crate::models::{
     AnnotationFeature, ChromosomeSummary, ExportFormat, NcbiDataType, OfflineVaultBundle,
@@ -272,6 +273,9 @@ pub struct GenomeVaultApp {
     pub show_kmer_audit_modal: bool,
     kmer_audit_k: usize,
     last_kmer_audit: Option<SetKmerAudit>,
+    pub show_codon_audit_modal: bool,
+    codon_audit_table: GeneticCode,
+    last_codon_audit: Option<SetCodonUsageAudit>,
     pub show_command_palette: bool,
     command_palette_query: String,
     command_palette_selected: usize,
@@ -359,6 +363,9 @@ impl GenomeVaultApp {
             show_kmer_audit_modal: false,
             kmer_audit_k: 11,
             last_kmer_audit: None,
+            show_codon_audit_modal: false,
+            codon_audit_table: GeneticCode::Standard,
+            last_codon_audit: None,
             show_command_palette: false,
             command_palette_query: String::new(),
             command_palette_selected: 0,
@@ -1159,6 +1166,7 @@ impl GenomeVaultApp {
             || self.show_import_bundle_modal
             || self.show_settings_modal
             || self.show_kmer_audit_modal
+            || self.show_codon_audit_modal
             || self.show_about_window
             || self.show_command_palette;
         let wants_kb = ctx.wants_keyboard_input();
@@ -1214,6 +1222,7 @@ impl GenomeVaultApp {
                 self.show_import_bundle_modal = false;
                 self.show_settings_modal = false;
                 self.show_kmer_audit_modal = false;
+                self.show_codon_audit_modal = false;
             }
             if !any_modal && i.modifiers.command && i.key_pressed(egui::Key::F) {
                 self.search_box_focus_requested = true;
@@ -2148,6 +2157,9 @@ impl GenomeVaultApp {
         if self.show_kmer_audit_modal {
             self.render_kmer_audit_modal(ctx);
         }
+        if self.show_codon_audit_modal {
+            self.render_codon_audit_modal(ctx);
+        }
 
         if self.show_about_window {
             let mut open = self.show_about_window;
@@ -2744,6 +2756,14 @@ impl GenomeVaultApp {
             {
                 self.run_active_set_kmer_audit();
                 self.show_kmer_audit_modal = true;
+            }
+            if ui
+                .button("Codon & CpG Audit")
+                .on_hover_text("Compute Wright ENC codon usage bias, RSCU, GC1/GC2/GC3, Karlin CpG/TpA O/E & cumulative GC-skew ori/ter")
+                .clicked()
+            {
+                self.run_active_set_codon_audit();
+                self.show_codon_audit_modal = true;
             }
         });
 
@@ -4336,6 +4356,154 @@ impl GenomeVaultApp {
         }
     }
 
+    fn run_active_set_codon_audit(&mut self) {
+        let set_name = self
+            .active_set_filter
+            .clone()
+            .unwrap_or_else(|| String::from("All Cached Records"));
+        let records = self.active_set_records_for_summary();
+        let audit = compute_set_codon_usage_audit(&set_name, &records, self.codon_audit_table);
+        self.status_toast = format!(
+            "Codon & CpG Audit ({}): {} seqs, mean ENC {:.2}, mean CpG O/E {:.3}, {} CpG-depleted.",
+            audit.set_name,
+            audit.analyzed_sequences,
+            audit.mean_enc,
+            audit.mean_cpg_oe,
+            audit.cpg_depleted_count
+        );
+        self.last_codon_audit = Some(audit);
+    }
+
+    fn export_active_set_codon_audit(&mut self, as_json: bool) {
+        if self.last_codon_audit.is_none() {
+            self.run_active_set_codon_audit();
+        }
+        let Some(audit) = self.last_codon_audit.as_ref() else {
+            return;
+        };
+        let stem = sanitize_set_filename(self.active_set_filter.as_deref())
+            .trim_end_matches(".fasta")
+            .to_string();
+        if as_json {
+            let path = format!("{stem}_codon_cpg_audit.json");
+            match format_set_codon_audit_json(audit)
+                .and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
+            {
+                Ok(()) => {
+                    self.status_toast = format!("Exported Codon & CpG Audit JSON -> ./{path}");
+                }
+                Err(e) => self.status_toast = format!("Codon Audit JSON export error: {e}"),
+            }
+        } else {
+            let path = format!("{stem}_codon_cpg_audit.csv");
+            let csv = format_set_codon_audit_csv(audit);
+            match std::fs::write(&path, csv) {
+                Ok(()) => {
+                    self.status_toast = format!("Exported Codon & CpG Audit CSV -> ./{path}");
+                }
+                Err(e) => self.status_toast = format!("Codon Audit CSV export error: {e}"),
+            }
+        }
+    }
+
+    fn render_codon_audit_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_codon_audit_modal;
+        let mut rerun = false;
+        let mut export_csv = false;
+        let mut export_json = false;
+        egui::Window::new("Set Codon Usage Bias (ENC/RSCU) & CpG O/E Audit")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(740.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Genetic Code:");
+                    if ui
+                        .selectable_label(
+                            self.codon_audit_table == GeneticCode::Standard,
+                            "Table 1 (Standard)",
+                        )
+                        .clicked()
+                    {
+                        self.codon_audit_table = GeneticCode::Standard;
+                        rerun = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.codon_audit_table == GeneticCode::VertebrateMitochondrial,
+                            "Table 2 (Vert. Mito)",
+                        )
+                        .clicked()
+                    {
+                        self.codon_audit_table = GeneticCode::VertebrateMitochondrial;
+                        rerun = true;
+                    }
+                    if ui.button("Recompute").clicked() {
+                        rerun = true;
+                    }
+                    if ui.button("Export CSV").clicked() {
+                        export_csv = true;
+                    }
+                    if ui.button("Export JSON").clicked() {
+                        export_json = true;
+                    }
+                });
+                ui.separator();
+                if let Some(audit) = &self.last_codon_audit {
+                    ui.strong(format!(
+                        "Set: {} | {} | Seqs: {} | Mean ENC: {:.2} | Mean GC3: {:.1}% | Mean CpG O/E: {:.3} (Depleted: {})",
+                        audit.set_name,
+                        audit.genetic_code,
+                        audit.analyzed_sequences,
+                        audit.mean_enc,
+                        audit.mean_gc3_pct,
+                        audit.mean_cpg_oe,
+                        audit.cpg_depleted_count
+                    ));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        egui::Grid::new("codon_audit_grid").striped(true).show(ui, |ui| {
+                            ui.strong("Accession");
+                            ui.strong("Codons");
+                            ui.strong("GC1/2/3%");
+                            ui.strong("ENC");
+                            ui.strong("Top RSCU");
+                            ui.strong("CpG O/E");
+                            ui.strong("TpA O/E");
+                            ui.strong("Ori / Ter bp");
+                            ui.end_row();
+                            for r in &audit.rows {
+                                ui.monospace(&r.accession);
+                                ui.small(format!("{}", r.codon_count));
+                                ui.small(format!("{:.0}/{:.0}/{:.0}", r.gc1_pct, r.gc2_pct, r.gc3_pct));
+                                ui.small(format!("{:.2}", r.effective_number_of_codons));
+                                ui.small(format!("{} ({:.2})", r.dominant_codon, r.dominant_codon_rscu));
+                                ui.small(format!("{:.3}", r.cpg_oe));
+                                ui.small(format!("{:.3}", r.tpa_oe));
+                                let ot = match (r.cum_gc_skew_min_bp, r.cum_gc_skew_max_bp) {
+                                    (Some(o), Some(t)) => format!("{o} / {t}"),
+                                    _ => "-".to_string(),
+                                };
+                                ui.small(ot);
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+            });
+        self.show_codon_audit_modal = open;
+        if rerun {
+            self.run_active_set_codon_audit();
+        }
+        if export_csv {
+            self.export_active_set_codon_audit(false);
+        }
+        if export_json {
+            self.export_active_set_codon_audit(true);
+        }
+    }
+
     fn filtered_palette_items(&self) -> Vec<VaultPaletteItem> {
         let mut items: Vec<VaultPaletteItem> = Vec::new();
         for (idx, gate) in NcbiDataType::ALL.iter().enumerate() {
@@ -4402,6 +4570,13 @@ impl GenomeVaultApp {
             hotkey: String::new(),
             keywords: String::from("kmer jaccard similarity orf 6-frame skew redundancy audit"),
             action: VaultPaletteAction::RunKmerOrfAudit,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Audit"),
+            label: String::from("Run Set Codon Usage (ENC/RSCU) & CpG O/E Audit"),
+            hotkey: String::new(),
+            keywords: String::from("codon usage enc rscu gc3 cpg tpa odds ratio ori ter skew audit"),
+            action: VaultPaletteAction::RunCodonUsageAudit,
         });
         items.push(VaultPaletteItem {
             category: String::from("Set"),
@@ -4508,6 +4683,11 @@ impl GenomeVaultApp {
                 self.run_active_set_kmer_audit();
                 self.show_kmer_audit_modal = true;
             }
+            VaultPaletteAction::RunCodonUsageAudit => {
+                self.central_view_mode = CentralViewMode::SetMultiFasta;
+                self.run_active_set_codon_audit();
+                self.show_codon_audit_modal = true;
+            }
             VaultPaletteAction::SelectSet(set_opt) => {
                 self.set_active_set_filter(set_opt);
                 self.central_view_mode = CentralViewMode::SetMultiFasta;
@@ -4609,6 +4789,7 @@ enum VaultPaletteAction {
     ExportSetSummaryCsv,
     ExportSetSummaryJson,
     RunKmerOrfAudit,
+    RunCodonUsageAudit,
     SelectSet(Option<String>),
     SelectRecord(String),
     OpenAccessionModal,

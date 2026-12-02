@@ -89,11 +89,12 @@ ncbi-genome-vault search "homo sapiens COX1" --offline --download-all --to-set "
 # Batch import an accession list (.txt / .csv / .tsv) into a Set
 ncbi-genome-vault import-list sample_cox1_accessions.txt --set "COX1 Panel" --offline
 
-# List Sets or export a wrapped / filtered Set Multi-FASTA, Set Genomic Summary (CSV/JSON), or Set K-mer & 6-Frame ORF Audit (CSV/JSON)
+# List Sets or export a wrapped / filtered Set Multi-FASTA, Set Genomic Summary (CSV/JSON), Set K-mer & 6-Frame ORF Audit (CSV/JSON), or Set Codon Usage (ENC/RSCU) & CpG O/E Audit (CSV/JSON)
 ncbi-genome-vault sets
 ncbi-genome-vault sets --export-fasta "Homo sapiens COX1" --output cox1.fasta --wrap 60 --header-style accession --alphabet nucleotide
 ncbi-genome-vault sets --summary "Homo sapiens COX1" --summary-json cox1_summary.json --summary-csv cox1_summary.csv
 ncbi-genome-vault sets --kmer-audit "Homo sapiens COX1" --kmer-k 11 --kmer-json cox1_kmer.json --kmer-csv cox1_kmer.csv
+ncbi-genome-vault sets --codon-audit "Homo sapiens COX1" --codon-table vert-mito --codon-json cox1_codon.json --codon-csv cox1_codon.csv
 
 # Direct gated accession fetch pinned to SQLite
 ncbi-genome-vault download NC_012920.1 --gate circular-genome --to-set "Mitogenomes"
@@ -118,8 +119,8 @@ cargo test --all-targets
 
 ### Observed Validation Metrics (`v1.1.0`)
 
-- **Test Suite (`cargo test --release`)**: `27 passed; 0 failed` (`tests/integration_tests.rs`: 27 integration tests covering 5-gate routing, accession parsing, multi-line GenBank & GFF3 parsing, `GeneticCode::VertebrateMitochondrial` Table 2 translation `ATGATATGATAA -> MMW*`, `NZ_CP`/`CP` circular gate inference, circular origin-wrap + reverse-strand `GenBankSlice` coordinate flipping, GFF3 `##FASTA` seqid alignment, empty-sequence Multi-FASTA zero `ambig_count`, ESearch `OR` grouping parentheses, chromosome fetch window clamping, full SQLite Set/Record CRUD, Set-wide comparative genomic summary metrics `min/median/max`, `N50`, `GC%`, codon-table distribution CSV/JSON export, 6-frame ORF screening across Table 1/Table 2, Set-wide `k`-mer Jaccard redundancy & GC/AT skew audit CSV/JSON exports, and `Ctrl+K` command palette).
-- **Set Comparative Genomic Summary & K-mer / ORF QC Audit**: `compute_set_genomic_summary` computes sequence count, min/median/max length, `N50`, `GC%` min/mean/max, and codon-table summary; `compute_set_kmer_audit` & `scan_six_frame_orfs` compute pairwise `k`-mer Jaccard similarity, near-duplicate redundancy flags (`>= 90%`), GC/AT skews, and 6-frame ORFs (`+1..+3`, `-1..-3`), wired into both the GUI Set Multi-FASTA panel (`Summary CSV`/`JSON` & `K-mer & ORF Audit`) and `ncbi-genome-vault sets --summary` / `--kmer-audit`.
+- **Test Suite (`cargo test --release`)**: `29 passed; 0 failed` (`tests/integration_tests.rs`: 29 integration tests covering 5-gate routing, accession parsing, multi-line GenBank & GFF3 parsing, `GeneticCode::VertebrateMitochondrial` Table 2 translation `ATGATATGATAA -> MMW*`, `NZ_CP`/`CP` circular gate inference, circular origin-wrap + reverse-strand `GenBankSlice` coordinate flipping, GFF3 `##FASTA` seqid alignment, empty-sequence Multi-FASTA zero `ambig_count`, ESearch `OR` grouping parentheses, chromosome fetch window clamping, full SQLite Set/Record CRUD, Set-wide comparative genomic summary metrics `min/median/max`, `N50`, `GC%`, codon-table distribution CSV/JSON export, 6-frame ORF screening across Table 1/Table 2, Set-wide `k`-mer Jaccard redundancy & GC/AT skew audit CSV/JSON exports, Wright (1990) `ENC` codon usage bias, `RSCU`, `GC1/GC2/GC3`, Karlin `CpG`/`TpA` O/E odds ratios & cumulative GC-skew `ori`/`ter` audit CSV/JSON exports, and `Ctrl+K` command palette).
+- **Set Comparative Genomic Summary, K-mer / ORF QC & Codon Usage / CpG Audit**: `compute_set_genomic_summary` computes sequence count, min/median/max length, `N50`, `GC%` min/mean/max, and codon-table summary; `compute_set_kmer_audit` & `scan_six_frame_orfs` compute pairwise `k`-mer Jaccard similarity, near-duplicate redundancy flags (`>= 90%`), GC/AT skews, and 6-frame ORFs (`+1..+3`, `-1..-3`); `compute_set_codon_usage_audit` computes Wright `ENC`, dominant `RSCU` codons, `GC1/GC2/GC3`, Karlin `CpG O/E` & `TpA O/E`, and circular cumulative GC-skew `ori`/`ter` positions, wired into both the GUI Set Multi-FASTA panel / `Ctrl+K` Command Palette and `ncbi-genome-vault sets --summary` / `--kmer-audit` / `--codon-audit`.
 - **Safety Posture**: `#![forbid(unsafe_code)]` enforced across library (`src/lib.rs`, all 9 library modules) and integration tests (`tests/integration_tests.rs`); `#![deny(unsafe_code)]` in `src/main.rs` with a single scoped `#[allow(unsafe_code)]` for Windows parent-console attachment on CLI invocations.
 - **Provenance & Checksums**: Every cached `VaultRecord` tracks canonical NCBI/UniProt URLs and a SHA-256 digest over `(accession, sequence, annotation_count)`.
 

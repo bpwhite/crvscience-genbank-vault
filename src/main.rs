@@ -18,7 +18,8 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ncbi_genome_vault::exporter::{
-    export_region, format_set_kmer_audit_csv, format_set_kmer_audit_json, format_set_summary_csv,
+    export_region, format_set_codon_audit_csv, format_set_codon_audit_json,
+    format_set_kmer_audit_csv, format_set_kmer_audit_json, format_set_summary_csv,
     format_set_summary_json, MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
 };
 use ncbi_genome_vault::gui::GenomeVaultApp;
@@ -27,7 +28,7 @@ use ncbi_genome_vault::models::{
     ExportFormat, NcbiDataType, OfflineVaultBundle, ParsedAccessionEntry, Strand,
 };
 use ncbi_genome_vault::ncbi_client::NcbiHarvester;
-use ncbi_genome_vault::parsers::parse_accession_list;
+use ncbi_genome_vault::parsers::{parse_accession_list, GeneticCode};
 use ncbi_genome_vault::query_router::route_search_query;
 use ncbi_genome_vault::seed_catalog::{build_verified_seed_catalog, build_verified_seed_sets};
 use ncbi_genome_vault::vault_sqlite::SqliteGenomeVault;
@@ -153,6 +154,18 @@ enum Commands {
         /// Optional CSV output path for `--kmer-audit`
         #[arg(long)]
         kmer_csv: Option<PathBuf>,
+        /// Compute Set-wide Codon Usage Bias (ENC, RSCU), GC1/GC2/GC3, CpG/TpA O/E & GC-skew ori/ter audit
+        #[arg(long)]
+        codon_audit: Option<String>,
+        /// Genetic code for `--codon-audit`: `standard` (Table 1) or `vert-mito` (Table 2)
+        #[arg(long, default_value = "standard")]
+        codon_table: String,
+        /// Optional JSON output path for `--codon-audit`
+        #[arg(long)]
+        codon_json: Option<PathBuf>,
+        /// Optional CSV output path for `--codon-audit`
+        #[arg(long)]
+        codon_csv: Option<PathBuf>,
         /// FASTA sequence line wrap width (`0` outputs single unwrapped sequence lines)
         #[arg(long, default_value_t = 70)]
         wrap: usize,
@@ -360,11 +373,39 @@ fn main() -> anyhow::Result<()> {
             kmer_k,
             kmer_json,
             kmer_csv,
+            codon_audit,
+            codon_table,
+            codon_json,
+            codon_csv,
             wrap,
             header_style,
             alphabet,
         } => {
-            if let Some(set_name) = kmer_audit {
+            if let Some(set_name) = codon_audit {
+                let code = match codon_table.trim().to_ascii_lowercase().as_str() {
+                    "vert-mito" | "vert_mito" | "mito" | "2" | "table2" => {
+                        GeneticCode::VertebrateMitochondrial
+                    }
+                    _ => GeneticCode::Standard,
+                };
+                let audit = vault
+                    .build_set_codon_usage_audit(&set_name, code)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let json_txt =
+                    format_set_codon_audit_json(&audit).map_err(|e| anyhow::anyhow!(e))?;
+                let csv_txt = format_set_codon_audit_csv(&audit);
+                if let Some(ref jp) = codon_json {
+                    std::fs::write(jp, &json_txt)?;
+                    println!("Saved Set Codon & CpG Audit JSON -> {:?}", jp);
+                }
+                if let Some(ref cp) = codon_csv {
+                    std::fs::write(cp, &csv_txt)?;
+                    println!("Saved Set Codon & CpG Audit CSV -> {:?}", cp);
+                }
+                if codon_json.is_none() && codon_csv.is_none() {
+                    println!("{}", json_txt);
+                }
+            } else if let Some(set_name) = kmer_audit {
                 let audit = vault
                     .build_set_kmer_audit(&set_name, kmer_k, 0.90)
                     .map_err(|e| anyhow::anyhow!(e))?;

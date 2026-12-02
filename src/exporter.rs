@@ -1391,3 +1391,360 @@ pub fn format_set_kmer_audit_csv(audit: &SetKmerAudit) -> String {
     }
     out
 }
+
+/// Per-record codon usage bias (Wright 1990 `ENC`, RSCU), positional GC (`GC1`/`GC2`/`GC3`),
+/// Karlin dinucleotide odds ratios (`CpG O/E`, `TpA O/E`), and cumulative GC-skew `ori`/`ter` locus estimates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequenceCodonCompositionRow {
+    pub accession: String,
+    pub organism: String,
+    pub length_bp: usize,
+    pub is_circular: bool,
+    pub codon_count: usize,
+    pub gc_pct: f64,
+    pub gc1_pct: f64,
+    pub gc2_pct: f64,
+    pub gc3_pct: f64,
+    pub cpg_oe: f64,
+    pub tpa_oe: f64,
+    pub effective_number_of_codons: f64,
+    pub dominant_codon: String,
+    pub dominant_codon_rscu: f64,
+    pub cum_gc_skew_min_bp: Option<usize>,
+    pub cum_gc_skew_max_bp: Option<usize>,
+}
+
+/// Set-wide codon usage bias, dinucleotide odds ratio, and circular GC-skew audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetCodonUsageAudit {
+    pub schema_version: String,
+    pub set_name: String,
+    pub genetic_code: String,
+    pub analyzed_sequences: usize,
+    pub mean_gc3_pct: f64,
+    pub mean_cpg_oe: f64,
+    pub mean_tpa_oe: f64,
+    pub mean_enc: f64,
+    pub cpg_depleted_count: usize,
+    pub strong_codon_bias_count: usize,
+    pub rows: Vec<SequenceCodonCompositionRow>,
+}
+
+fn translate_single_codon(codon: &[u8; 3], code: GeneticCode) -> Option<char> {
+    let s = std::str::from_utf8(codon).ok()?;
+    translate_dna_frame_with_table(s, 0, code).chars().next()
+}
+
+/// Computes Wright (1990) Effective Number of Codons (`ENC`, `20.0..=61.0`), positional GC1/2/3,
+/// dominant RSCU codon, Karlin `CpG O/E` & `TpA O/E`, and cumulative GC-skew min/max positions.
+pub fn compute_sequence_codon_composition(
+    rec: &VaultRecord,
+    code: GeneticCode,
+) -> Option<SequenceCodonCompositionRow> {
+    if rec.data_type.is_amino_acid() {
+        return None;
+    }
+    let clean: Vec<u8> = rec
+        .sequence
+        .bytes()
+        .filter_map(|b| match b.to_ascii_uppercase() {
+            b'A' | b'C' | b'G' | b'T' => Some(b.to_ascii_uppercase()),
+            b'U' => Some(b'T'),
+            _ => None,
+        })
+        .collect();
+    if clean.len() < 3 {
+        return None;
+    }
+
+    let mut count_a = 0_usize;
+    let mut count_c = 0_usize;
+    let mut count_g = 0_usize;
+    let mut count_t = 0_usize;
+    for &b in &clean {
+        match b {
+            b'A' => count_a += 1,
+            b'C' => count_c += 1,
+            b'G' => count_g += 1,
+            b'T' => count_t += 1,
+            _ => {}
+        }
+    }
+    let n_bp = clean.len() as f64;
+    let gc_pct = ((count_c + count_g) as f64 / n_bp) * 100.0;
+
+    // Karlin dinucleotide odds ratios: O/E = f(XY) / (f(X) * f(Y))
+    let mut cpg_count = 0_usize;
+    let mut tpa_count = 0_usize;
+    for w in clean.windows(2) {
+        if w[0] == b'C' && w[1] == b'G' {
+            cpg_count += 1;
+        } else if w[0] == b'T' && w[1] == b'A' {
+            tpa_count += 1;
+        }
+    }
+    let n_dinuc = clean.len().saturating_sub(1).max(1) as f64;
+    let f_a = count_a as f64 / n_bp;
+    let f_c = count_c as f64 / n_bp;
+    let f_g = count_g as f64 / n_bp;
+    let f_t = count_t as f64 / n_bp;
+    let cpg_oe = if f_c * f_g > 1e-12 {
+        (cpg_count as f64 / n_dinuc) / (f_c * f_g)
+    } else {
+        0.0
+    };
+    let tpa_oe = if f_t * f_a > 1e-12 {
+        (tpa_count as f64 / n_dinuc) / (f_t * f_a)
+    } else {
+        0.0
+    };
+
+    // Cumulative GC-skew extrema (putative ori = min, ter = max) in 1-based bp coordinates
+    let (cum_gc_skew_min_bp, cum_gc_skew_max_bp) = if clean.len() >= 12 {
+        let mut cum = 0.0_f64;
+        let mut min_val = f64::INFINITY;
+        let mut max_val = f64::NEG_INFINITY;
+        let mut min_pos = 1_usize;
+        let mut max_pos = 1_usize;
+        for (idx, &b) in clean.iter().enumerate() {
+            if b == b'G' {
+                cum += 1.0;
+            } else if b == b'C' {
+                cum -= 1.0;
+            }
+            if cum < min_val {
+                min_val = cum;
+                min_pos = idx + 1;
+            }
+            if cum > max_val {
+                max_val = cum;
+                max_pos = idx + 1;
+            }
+        }
+        (Some(min_pos), Some(max_pos))
+    } else {
+        (None, None)
+    };
+
+    // Enumerate all 64 sense codons under `code` to determine exact synonymous degeneracy families
+    const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+    let mut aa_codons: BTreeMap<char, Vec<[u8; 3]>> = BTreeMap::new();
+    for &b1 in &BASES {
+        for &b2 in &BASES {
+            for &b3 in &BASES {
+                let c = [b1, b2, b3];
+                if let Some(aa) = translate_single_codon(&c, code) {
+                    if aa != '*' && aa != 'X' {
+                        aa_codons.entry(aa).or_default().push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    // Count frame-0 codons & positional GC1/GC2/GC3
+    let mut codon_counts: BTreeMap<[u8; 3], usize> = BTreeMap::new();
+    let mut gc1 = 0_usize;
+    let mut gc2 = 0_usize;
+    let mut gc3 = 0_usize;
+    let mut total_codons = 0_usize;
+    for chunk in clean.chunks_exact(3) {
+        let c = [chunk[0], chunk[1], chunk[2]];
+        if matches!(c[0], b'G' | b'C') {
+            gc1 += 1;
+        }
+        if matches!(c[1], b'G' | b'C') {
+            gc2 += 1;
+        }
+        if matches!(c[2], b'G' | b'C') {
+            gc3 += 1;
+        }
+        total_codons += 1;
+        *codon_counts.entry(c).or_insert(0) += 1;
+    }
+    let denom_c = total_codons.max(1) as f64;
+    let gc1_pct = (gc1 as f64 / denom_c) * 100.0;
+    let gc2_pct = (gc2 as f64 / denom_c) * 100.0;
+    let gc3_pct = (gc3 as f64 / denom_c) * 100.0;
+
+    // Wright (1990) F_k homozygosity per degeneracy class (k = 2, 3, 4, 6) and dominant RSCU codon
+    let mut f_by_deg: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    let mut dominant_codon = String::from("---");
+    let mut dominant_codon_rscu = 0.0_f64;
+
+    for codons in aa_codons.values() {
+        let k = codons.len();
+        let n_aa: usize = codons
+            .iter()
+            .map(|c| codon_counts.get(c).copied().unwrap_or(0))
+            .sum();
+        if n_aa == 0 {
+            continue;
+        }
+        if k >= 2 {
+            for c in codons {
+                let obs = codon_counts.get(c).copied().unwrap_or(0) as f64;
+                let rscu = (obs * (k as f64)) / (n_aa as f64);
+                if rscu > dominant_codon_rscu {
+                    dominant_codon_rscu = rscu;
+                    dominant_codon = std::str::from_utf8(c).unwrap_or("---").to_string();
+                }
+            }
+        }
+        if k >= 2 && n_aa >= 2 {
+            let nf = n_aa as f64;
+            let sum_p2: f64 = codons
+                .iter()
+                .map(|c| {
+                    let p = codon_counts.get(c).copied().unwrap_or(0) as f64 / nf;
+                    p * p
+                })
+                .sum();
+            let f_hat = ((nf * sum_p2) - 1.0) / (nf - 1.0);
+            if f_hat > 0.0 {
+                f_by_deg.entry(k).or_default().push(f_hat.clamp(1.0 / (k as f64), 1.0));
+            }
+        }
+    }
+
+    let mean_f = |deg: usize| -> f64 {
+        match f_by_deg.get(&deg) {
+            Some(vals) if !vals.is_empty() => vals.iter().sum::<f64>() / (vals.len() as f64),
+            _ => 1.0 / (deg as f64),
+        }
+    };
+    let n_deg = |deg: usize| -> f64 {
+        aa_codons.values().filter(|v| v.len() == deg).count() as f64
+    };
+    let single_codon_aas = n_deg(1);
+    let mut enc = single_codon_aas;
+    for deg in [2_usize, 3, 4, 6] {
+        let count_k = n_deg(deg);
+        if count_k > 0.0 {
+            enc += count_k / mean_f(deg);
+        }
+    }
+    let effective_number_of_codons = enc.clamp(20.0, 61.0);
+
+    Some(SequenceCodonCompositionRow {
+        accession: rec.accession.clone(),
+        organism: rec.organism.clone(),
+        length_bp: clean.len(),
+        is_circular: rec.topology_circular,
+        codon_count: total_codons,
+        gc_pct: (gc_pct * 100.0).round() / 100.0,
+        gc1_pct: (gc1_pct * 100.0).round() / 100.0,
+        gc2_pct: (gc2_pct * 100.0).round() / 100.0,
+        gc3_pct: (gc3_pct * 100.0).round() / 100.0,
+        cpg_oe: (cpg_oe * 10000.0).round() / 10000.0,
+        tpa_oe: (tpa_oe * 10000.0).round() / 10000.0,
+        effective_number_of_codons: (effective_number_of_codons * 100.0).round() / 100.0,
+        dominant_codon,
+        dominant_codon_rscu: (dominant_codon_rscu * 1000.0).round() / 1000.0,
+        cum_gc_skew_min_bp,
+        cum_gc_skew_max_bp,
+    })
+}
+
+/// Computes Set-wide Codon Usage Bias (`ENC`, `RSCU`), `GC1/GC2/GC3`, `CpG O/E`, `TpA O/E`,
+/// and cumulative GC-skew `ori`/`ter` estimates across all cached nucleotide records in a Set.
+pub fn compute_set_codon_usage_audit(
+    set_name: &str,
+    records: &[VaultRecord],
+    code: GeneticCode,
+) -> SetCodonUsageAudit {
+    let rows: Vec<SequenceCodonCompositionRow> = records
+        .iter()
+        .filter_map(|r| compute_sequence_codon_composition(r, code))
+        .collect();
+    let n = rows.len().max(1) as f64;
+    let mean_gc3_pct = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.gc3_pct).sum::<f64>() / n * 100.0).round() / 100.0
+    };
+    let mean_cpg_oe = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.cpg_oe).sum::<f64>() / n * 10000.0).round() / 10000.0
+    };
+    let mean_tpa_oe = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.tpa_oe).sum::<f64>() / n * 10000.0).round() / 10000.0
+    };
+    let mean_enc = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.effective_number_of_codons).sum::<f64>() / n * 100.0).round() / 100.0
+    };
+    let cpg_depleted_count = rows.iter().filter(|r| r.cpg_oe < 0.65).count();
+    let strong_codon_bias_count = rows
+        .iter()
+        .filter(|r| r.effective_number_of_codons < 40.0)
+        .count();
+
+    let genetic_code = match code {
+        GeneticCode::Standard => String::from("Table 1 (Standard)"),
+        GeneticCode::VertebrateMitochondrial => String::from("Table 2 (Vertebrate Mitochondrial)"),
+    };
+
+    SetCodonUsageAudit {
+        schema_version: String::from("genbank-vault-codon-cpg-audit/v1"),
+        set_name: set_name.to_string(),
+        genetic_code,
+        analyzed_sequences: rows.len(),
+        mean_gc3_pct,
+        mean_cpg_oe,
+        mean_tpa_oe,
+        mean_enc,
+        cpg_depleted_count,
+        strong_codon_bias_count,
+        rows,
+    }
+}
+
+pub fn format_set_codon_audit_json(audit: &SetCodonUsageAudit) -> Result<String, String> {
+    serde_json::to_string_pretty(audit)
+        .map_err(|e| format!("Failed serializing codon/CpG audit JSON: {e}"))
+}
+
+pub fn format_set_codon_audit_csv(audit: &SetCodonUsageAudit) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(
+        "set_name,genetic_code,accession,organism,length_bp,is_circular,codon_count,gc_pct,gc1_pct,gc2_pct,gc3_pct,cpg_oe,tpa_oe,enc,dominant_codon,dominant_codon_rscu,cum_gc_skew_min_bp,cum_gc_skew_max_bp\n",
+    );
+    for r in &audit.rows {
+        let ori = r
+            .cum_gc_skew_min_bp
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let ter = r
+            .cum_gc_skew_max_bp
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.4},{:.4},{:.2},{},{:.3},{},{}",
+            csv_escape_field(&audit.set_name),
+            csv_escape_field(&audit.genetic_code),
+            csv_escape_field(&r.accession),
+            csv_escape_field(&r.organism),
+            r.length_bp,
+            r.is_circular,
+            r.codon_count,
+            r.gc_pct,
+            r.gc1_pct,
+            r.gc2_pct,
+            r.gc3_pct,
+            r.cpg_oe,
+            r.tpa_oe,
+            r.effective_number_of_codons,
+            csv_escape_field(&r.dominant_codon),
+            r.dominant_codon_rscu,
+            ori,
+            ter
+        );
+    }
+    out
+}

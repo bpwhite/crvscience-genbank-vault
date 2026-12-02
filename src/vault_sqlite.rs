@@ -326,6 +326,22 @@ impl SqliteGenomeVault {
         Ok(compute_set_kmer_audit(set_name, &records, k, redundancy_threshold))
     }
 
+    /// Computes Set-wide Codon Usage Bias (`ENC`, `RSCU`), `GC1/GC2/GC3`, `CpG O/E`, `TpA O/E`,
+    /// and circular cumulative GC-skew `ori`/`ter` audit for a named `RecordSet`.
+    pub fn build_set_codon_usage_audit(
+        &self,
+        set_name: &str,
+        code: crate::parsers::GeneticCode,
+    ) -> Result<crate::exporter::SetCodonUsageAudit, String> {
+        let records = self.get_records_in_set(set_name)?;
+        if records.is_empty() {
+            return Err(format!("Set '{}' contains no locally cached records.", set_name));
+        }
+        Ok(crate::exporter::compute_set_codon_usage_audit(
+            set_name, &records, code,
+        ))
+    }
+
     /// Batch downloads (or resolves from cache / queues offline) multiple selected accessions directly into a named `RecordSet`.
     pub fn download_entries_to_set(
         &self,

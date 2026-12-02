@@ -827,3 +827,110 @@ fn test_ctrl_k_opens_kmer_orf_audit_modal_headlessly() {
     assert!(app.show_kmer_audit_modal);
 }
 
+#[test]
+fn test_codon_usage_enc_rscu_and_cpg_odds_ratios() {
+    use ncbi_genome_vault::exporter::{
+        compute_sequence_codon_composition, compute_set_codon_usage_audit,
+        format_set_codon_audit_csv, format_set_codon_audit_json,
+    };
+    use ncbi_genome_vault::parsers::GeneticCode;
+
+    // Strongly biased sequence: repeats exclusively one codon per amino acid (GCT=Ala, CTG=Leu, TTT=Phe, AAA=Lys)
+    let biased_seq = "GCTCTGTTTAAA".repeat(25);
+    // Uniform synonymous usage across Ala (GCT/GCC/GCA/GCG) and Leu (TTA/TTG/CTT/CTC/CTA/CTG)
+    let uniform_seq = "GCTGCCGCAGCGTTATTGCTTCTCCTACTG".repeat(12);
+
+    let mut rec_biased = build_verified_seed_catalog()
+        .into_iter()
+        .find(|r| r.data_type == NcbiDataType::Nucleotide)
+        .expect("nucleotide seed");
+    rec_biased.accession = "SYN_BIASED_1".to_string();
+    rec_biased.sequence = biased_seq;
+    rec_biased.length = rec_biased.sequence.len() as u64;
+
+    let mut rec_uniform = rec_biased.clone();
+    rec_uniform.accession = "SYN_UNIFORM_1".to_string();
+    rec_uniform.sequence = uniform_seq;
+    rec_uniform.length = rec_uniform.sequence.len() as u64;
+
+    let row_biased = compute_sequence_codon_composition(&rec_biased, GeneticCode::Standard)
+        .expect("biased codon row");
+    let row_uniform = compute_sequence_codon_composition(&rec_uniform, GeneticCode::Standard)
+        .expect("uniform codon row");
+
+    assert!(
+        row_biased.effective_number_of_codons < row_uniform.effective_number_of_codons,
+        "Biased ENC ({}) must be strictly lower than uniform ENC ({})",
+        row_biased.effective_number_of_codons,
+        row_uniform.effective_number_of_codons
+    );
+    assert!((20.0..=61.0).contains(&row_biased.effective_number_of_codons));
+    assert!((20.0..=61.0).contains(&row_uniform.effective_number_of_codons));
+    assert!(row_biased.dominant_codon_rscu >= 3.9);
+    // GCTCTGTTTAAA has zero CG dinucleotides -> CpG O/E == 0.0
+    assert!((row_biased.cpg_oe - 0.0).abs() < 1e-6);
+    assert!(row_uniform.cpg_oe > 0.5);
+
+    let set_audit =
+        compute_set_codon_usage_audit("Synthetic Panel", &[rec_biased, rec_uniform], GeneticCode::Standard);
+    assert_eq!(set_audit.analyzed_sequences, 2);
+    assert_eq!(set_audit.cpg_depleted_count, 1);
+
+    let json = format_set_codon_audit_json(&set_audit).expect("codon json");
+    assert!(json.contains("\"effective_number_of_codons\""));
+    let csv = format_set_codon_audit_csv(&set_audit);
+    assert_eq!(csv.lines().count(), 3);
+    assert!(csv.contains("cpg_oe,tpa_oe,enc"));
+}
+
+#[test]
+fn test_sqlite_set_codon_audit_and_ctrl_k_modal() {
+    use ncbi_genome_vault::parsers::GeneticCode;
+
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+    let audit = vault
+        .build_set_codon_usage_audit("Homo sapiens COX1", GeneticCode::VertebrateMitochondrial)
+        .expect("codon audit on seeded COX1 set");
+    assert!(audit.analyzed_sequences >= 1);
+    assert!((20.0..=61.0).contains(&audit.mean_enc));
+
+    let mut app = GenomeVaultApp::new(vault, None);
+    let ctx = egui::Context::default();
+    assert!(!app.show_codon_audit_modal);
+
+    let mut raw_open = egui::RawInput::default();
+    raw_open.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_open.modifiers = egui::Modifiers::CTRL;
+    raw_open.events.push(egui::Event::Key {
+        key: egui::Key::K,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL,
+    });
+    let _ = ctx.run(raw_open, |c| app.ui_step(c));
+    assert!(app.show_command_palette);
+
+    let mut raw_text = egui::RawInput::default();
+    raw_text.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_text.events.push(egui::Event::Text("cpg".to_string()));
+    let _ = ctx.run(raw_text, |c| app.ui_step(c));
+
+    let mut raw_enter = egui::RawInput::default();
+    raw_enter.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_enter.events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw_enter, |c| app.ui_step(c));
+
+    assert!(!app.show_command_palette);
+    assert!(app.show_codon_audit_modal);
+}
+
