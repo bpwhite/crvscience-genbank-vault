@@ -342,6 +342,22 @@ impl SqliteGenomeVault {
         ))
     }
 
+    /// Computes Set-wide protein physicochemical (MW, pI, charge, GRAVY, aliphatic index, TM helices)
+    /// and nucleotide complexity / virtual 8-enzyme restriction digest audit for a named `RecordSet`.
+    pub fn build_set_biophysical_audit(
+        &self,
+        set_name: &str,
+        code: crate::parsers::GeneticCode,
+    ) -> Result<crate::exporter::SetBiophysicalAudit, String> {
+        let records = self.get_records_in_set(set_name)?;
+        if records.is_empty() {
+            return Err(format!("Set '{}' contains no locally cached records.", set_name));
+        }
+        Ok(crate::exporter::compute_set_biophysical_audit(
+            set_name, &records, code,
+        ))
+    }
+
     /// Batch downloads (or resolves from cache / queues offline) multiple selected accessions directly into a named `RecordSet`.
     pub fn download_entries_to_set(
         &self,

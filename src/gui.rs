@@ -16,11 +16,13 @@
 #![forbid(unsafe_code)]
 
 use crate::exporter::{
-    build_multifasta_report, compute_set_codon_usage_audit, compute_set_genomic_summary,
-    compute_set_kmer_audit, export_region, format_set_codon_audit_csv, format_set_codon_audit_json,
-    format_set_kmer_audit_csv, format_set_kmer_audit_json, format_set_summary_csv,
-    format_set_summary_json, wrap_fasta_sequence, MultiFastaAlphabetFilter, MultiFastaHeaderStyle,
-    MultiFastaOptions, MultiFastaReport, SetCodonUsageAudit, SetKmerAudit,
+    build_multifasta_report, compute_set_biophysical_audit, compute_set_codon_usage_audit,
+    compute_set_genomic_summary, compute_set_kmer_audit, export_region,
+    format_set_biophysical_audit_csv, format_set_biophysical_audit_json,
+    format_set_codon_audit_csv, format_set_codon_audit_json, format_set_kmer_audit_csv,
+    format_set_kmer_audit_json, format_set_summary_csv, format_set_summary_json,
+    wrap_fasta_sequence, MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
+    MultiFastaReport, SetBiophysicalAudit, SetCodonUsageAudit, SetKmerAudit,
 };
 use crate::models::{
     AnnotationFeature, ChromosomeSummary, ExportFormat, NcbiDataType, OfflineVaultBundle,
@@ -276,6 +278,8 @@ pub struct GenomeVaultApp {
     pub show_codon_audit_modal: bool,
     codon_audit_table: GeneticCode,
     last_codon_audit: Option<SetCodonUsageAudit>,
+    pub show_biophysical_audit_modal: bool,
+    last_biophysical_audit: Option<SetBiophysicalAudit>,
     pub show_command_palette: bool,
     command_palette_query: String,
     command_palette_selected: usize,
@@ -366,6 +370,8 @@ impl GenomeVaultApp {
             show_codon_audit_modal: false,
             codon_audit_table: GeneticCode::Standard,
             last_codon_audit: None,
+            show_biophysical_audit_modal: false,
+            last_biophysical_audit: None,
             show_command_palette: false,
             command_palette_query: String::new(),
             command_palette_selected: 0,
@@ -1167,6 +1173,7 @@ impl GenomeVaultApp {
             || self.show_settings_modal
             || self.show_kmer_audit_modal
             || self.show_codon_audit_modal
+            || self.show_biophysical_audit_modal
             || self.show_about_window
             || self.show_command_palette;
         let wants_kb = ctx.wants_keyboard_input();
@@ -1223,6 +1230,7 @@ impl GenomeVaultApp {
                 self.show_settings_modal = false;
                 self.show_kmer_audit_modal = false;
                 self.show_codon_audit_modal = false;
+                self.show_biophysical_audit_modal = false;
             }
             if !any_modal && i.modifiers.command && i.key_pressed(egui::Key::F) {
                 self.search_box_focus_requested = true;
@@ -2160,6 +2168,9 @@ impl GenomeVaultApp {
         if self.show_codon_audit_modal {
             self.render_codon_audit_modal(ctx);
         }
+        if self.show_biophysical_audit_modal {
+            self.render_biophysical_audit_modal(ctx);
+        }
 
         if self.show_about_window {
             let mut open = self.show_about_window;
@@ -2764,6 +2775,14 @@ impl GenomeVaultApp {
             {
                 self.run_active_set_codon_audit();
                 self.show_codon_audit_modal = true;
+            }
+            if ui
+                .button("Biophysical & Digest")
+                .on_hover_text("Compute Protein MW (kDa), theoretical pI, charge at pH 7.4, GRAVY, Ikai aliphatic index, TM helices, Shannon entropy & 8-enzyme restriction sites")
+                .clicked()
+            {
+                self.run_active_set_biophysical_audit();
+                self.show_biophysical_audit_modal = true;
             }
         });
 
@@ -4504,6 +4523,156 @@ impl GenomeVaultApp {
         }
     }
 
+    fn run_active_set_biophysical_audit(&mut self) {
+        let set_name = self
+            .active_set_filter
+            .clone()
+            .unwrap_or_else(|| String::from("All Cached Records"));
+        let records = self.active_set_records_for_summary();
+        let audit = compute_set_biophysical_audit(&set_name, &records, self.codon_audit_table);
+        self.status_toast = format!(
+            "Biophysical & Digest Audit ({}): {} recs, mean MW {:.2} kDa, mean pI {:.2}, mean GRAVY {:.3}, {} restriction sites.",
+            audit.set_name,
+            audit.analyzed_records,
+            audit.mean_mw_kda,
+            audit.mean_pi,
+            audit.mean_gravy,
+            audit.total_restriction_sites
+        );
+        self.last_biophysical_audit = Some(audit);
+    }
+
+    fn export_active_set_biophysical_audit(&mut self, as_json: bool) {
+        if self.last_biophysical_audit.is_none() {
+            self.run_active_set_biophysical_audit();
+        }
+        let Some(audit) = self.last_biophysical_audit.as_ref() else {
+            return;
+        };
+        let stem = sanitize_set_filename(self.active_set_filter.as_deref())
+            .trim_end_matches(".fasta")
+            .to_string();
+        if as_json {
+            let path = format!("{stem}_biophysical_audit.json");
+            match format_set_biophysical_audit_json(audit)
+                .and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
+            {
+                Ok(()) => {
+                    self.status_toast = format!("Exported Biophysical Audit JSON -> ./{path}");
+                }
+                Err(e) => self.status_toast = format!("Biophysical Audit JSON export error: {e}"),
+            }
+        } else {
+            let path = format!("{stem}_biophysical_audit.csv");
+            let csv = format_set_biophysical_audit_csv(audit);
+            match std::fs::write(&path, csv) {
+                Ok(()) => {
+                    self.status_toast = format!("Exported Biophysical Audit CSV -> ./{path}");
+                }
+                Err(e) => self.status_toast = format!("Biophysical Audit CSV export error: {e}"),
+            }
+        }
+    }
+
+    fn render_biophysical_audit_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_biophysical_audit_modal;
+        let mut rerun = false;
+        let mut export_csv = false;
+        let mut export_json = false;
+        egui::Window::new("Set Biophysical (MW / pI / GRAVY / TM) & Restriction Digest Audit")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(820.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("ORF Code:");
+                    if ui
+                        .selectable_label(
+                            self.codon_audit_table == GeneticCode::Standard,
+                            "Table 1 (Standard)",
+                        )
+                        .clicked()
+                    {
+                        self.codon_audit_table = GeneticCode::Standard;
+                        rerun = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.codon_audit_table == GeneticCode::VertebrateMitochondrial,
+                            "Table 2 (Vert. Mito)",
+                        )
+                        .clicked()
+                    {
+                        self.codon_audit_table = GeneticCode::VertebrateMitochondrial;
+                        rerun = true;
+                    }
+                    if ui.button("Recompute").clicked() {
+                        rerun = true;
+                    }
+                    if ui.button("Export CSV").clicked() {
+                        export_csv = true;
+                    }
+                    if ui.button("Export JSON").clicked() {
+                        export_json = true;
+                    }
+                });
+                ui.separator();
+                if let Some(audit) = &self.last_biophysical_audit {
+                    ui.strong(format!(
+                        "Set: {} | Recs: {} | Mean MW: {:.2} kDa | Mean pI: {:.2} | Mean GRAVY: {:.3} | Mean Aliphatic: {:.1} | TM Recs: {} | Digest Sites: {}",
+                        audit.set_name,
+                        audit.analyzed_records,
+                        audit.mean_mw_kda,
+                        audit.mean_pi,
+                        audit.mean_gravy,
+                        audit.mean_aliphatic_index,
+                        audit.total_tm_helix_records,
+                        audit.total_restriction_sites
+                    ));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        egui::Grid::new("biophysical_audit_grid").striped(true).show(ui, |ui| {
+                            ui.strong("Accession");
+                            ui.strong("AA");
+                            ui.strong("MW kDa");
+                            ui.strong("pI");
+                            ui.strong("Q(7.4)");
+                            ui.strong("GRAVY");
+                            ui.strong("Aliph.");
+                            ui.strong("TM");
+                            ui.strong("H (bits)");
+                            ui.strong("Digest Sites");
+                            ui.end_row();
+                            for r in &audit.rows {
+                                ui.monospace(&r.accession);
+                                ui.small(format!("{}", r.aa_length));
+                                ui.small(format!("{:.2}", r.molecular_weight_kda));
+                                ui.small(format!("{:.2}", r.isoelectric_point_pi));
+                                ui.small(format!("{:+.1}", r.net_charge_ph74));
+                                ui.small(format!("{:+.2}", r.gravy));
+                                ui.small(format!("{:.1}", r.aliphatic_index));
+                                ui.small(format!("{}", r.tm_helix_segments));
+                                ui.small(format!("{:.2}", r.shannon_entropy_bits));
+                                ui.small(format!("{} ({})", r.restriction_sites_total, r.restriction_enzyme_summary));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+            });
+        self.show_biophysical_audit_modal = open;
+        if rerun {
+            self.run_active_set_biophysical_audit();
+        }
+        if export_csv {
+            self.export_active_set_biophysical_audit(false);
+        }
+        if export_json {
+            self.export_active_set_biophysical_audit(true);
+        }
+    }
+
     fn filtered_palette_items(&self) -> Vec<VaultPaletteItem> {
         let mut items: Vec<VaultPaletteItem> = Vec::new();
         for (idx, gate) in NcbiDataType::ALL.iter().enumerate() {
@@ -4577,6 +4746,13 @@ impl GenomeVaultApp {
             hotkey: String::new(),
             keywords: String::from("codon usage enc rscu gc3 cpg tpa odds ratio ori ter skew audit"),
             action: VaultPaletteAction::RunCodonUsageAudit,
+        });
+        items.push(VaultPaletteItem {
+            category: String::from("Audit"),
+            label: String::from("Run Set Biophysical (MW/pI/GRAVY/TM) & Restriction Digest Audit"),
+            hotkey: String::new(),
+            keywords: String::from("biophysical protein mw pi isoelectric gravy aliphatic tm helix shannon entropy restriction digest audit"),
+            action: VaultPaletteAction::RunBiophysicalAudit,
         });
         items.push(VaultPaletteItem {
             category: String::from("Set"),
@@ -4688,6 +4864,11 @@ impl GenomeVaultApp {
                 self.run_active_set_codon_audit();
                 self.show_codon_audit_modal = true;
             }
+            VaultPaletteAction::RunBiophysicalAudit => {
+                self.central_view_mode = CentralViewMode::SetMultiFasta;
+                self.run_active_set_biophysical_audit();
+                self.show_biophysical_audit_modal = true;
+            }
             VaultPaletteAction::SelectSet(set_opt) => {
                 self.set_active_set_filter(set_opt);
                 self.central_view_mode = CentralViewMode::SetMultiFasta;
@@ -4790,6 +4971,7 @@ enum VaultPaletteAction {
     ExportSetSummaryJson,
     RunKmerOrfAudit,
     RunCodonUsageAudit,
+    RunBiophysicalAudit,
     SelectSet(Option<String>),
     SelectRecord(String),
     OpenAccessionModal,

@@ -1748,3 +1748,480 @@ pub fn format_set_codon_audit_csv(audit: &SetCodonUsageAudit) -> String {
     }
     out
 }
+
+/// Per-record biophysical (protein MW, pI, charge at pH 7.4, GRAVY, aromaticity, Ikai aliphatic index, TM helices)
+/// and nucleotide sequence complexity (Shannon entropy, max homopolymer run, 8-enzyme 6-cutter restriction site count) profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BiophysicalRecordProfile {
+    pub accession: String,
+    pub organism: String,
+    pub data_type: String,
+    pub source_alphabet: String,
+    pub aa_length: usize,
+    pub molecular_weight_kda: f64,
+    pub isoelectric_point_pi: f64,
+    pub net_charge_ph74: f64,
+    pub gravy: f64,
+    pub aromaticity_pct: f64,
+    pub aliphatic_index: f64,
+    pub tm_helix_segments: usize,
+    pub shannon_entropy_bits: f64,
+    pub max_homopolymer_run: usize,
+    pub restriction_sites_total: usize,
+    pub restriction_enzyme_summary: String,
+}
+
+/// Set-wide protein physicochemical & nucleotide complexity / virtual restriction digest audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetBiophysicalAudit {
+    pub schema_version: String,
+    pub set_name: String,
+    pub genetic_code: String,
+    pub analyzed_records: usize,
+    pub mean_mw_kda: f64,
+    pub mean_pi: f64,
+    pub mean_gravy: f64,
+    pub mean_aliphatic_index: f64,
+    pub mean_shannon_entropy_bits: f64,
+    pub total_tm_helix_records: usize,
+    pub total_restriction_sites: usize,
+    pub rows: Vec<BiophysicalRecordProfile>,
+}
+
+fn residue_avg_mass_da(aa: u8) -> f64 {
+    match aa {
+        b'A' => 89.094,
+        b'R' => 174.203,
+        b'N' => 132.119,
+        b'D' => 133.104,
+        b'C' => 121.154,
+        b'E' => 147.131,
+        b'Q' => 146.146,
+        b'G' => 75.067,
+        b'H' => 155.156,
+        b'I' => 131.175,
+        b'L' => 131.175,
+        b'K' => 146.189,
+        b'M' => 149.208,
+        b'F' => 165.192,
+        b'P' => 115.132,
+        b'S' => 105.093,
+        b'T' => 119.119,
+        b'W' => 204.228,
+        b'Y' => 181.191,
+        b'V' => 117.148,
+        _ => 110.0,
+    }
+}
+
+fn kyte_doolittle_score(aa: u8) -> f64 {
+    match aa {
+        b'I' => 4.5,
+        b'V' => 4.2,
+        b'L' => 3.8,
+        b'F' => 2.8,
+        b'C' => 2.5,
+        b'M' => 1.9,
+        b'A' => 1.8,
+        b'G' => -0.4,
+        b'T' => -0.7,
+        b'S' => -0.8,
+        b'W' => -0.9,
+        b'Y' => -1.3,
+        b'P' => -1.6,
+        b'H' => -3.2,
+        b'E' => -3.5,
+        b'Q' => -3.5,
+        b'D' => -3.5,
+        b'N' => -3.5,
+        b'K' => -3.9,
+        b'R' => -4.5,
+        _ => 0.0,
+    }
+}
+
+fn peptide_net_charge_at_ph(aa_bytes: &[u8], ph: f64) -> f64 {
+    if aa_bytes.is_empty() {
+        return 0.0;
+    }
+    let mut n_d = 0.0_f64;
+    let mut n_e = 0.0_f64;
+    let mut n_c = 0.0_f64;
+    let mut n_y = 0.0_f64;
+    let mut n_h = 0.0_f64;
+    let mut n_k = 0.0_f64;
+    let mut n_r = 0.0_f64;
+    for &b in aa_bytes {
+        match b {
+            b'D' => n_d += 1.0,
+            b'E' => n_e += 1.0,
+            b'C' => n_c += 1.0,
+            b'Y' => n_y += 1.0,
+            b'H' => n_h += 1.0,
+            b'K' => n_k += 1.0,
+            b'R' => n_r += 1.0,
+            _ => {}
+        }
+    }
+    // EMBOSS / Bjellqvist pKa values
+    let pos = 1.0 / (1.0 + 10.0_f64.powf(ph - 8.6)) // N-terminus
+        + n_k / (1.0 + 10.0_f64.powf(ph - 10.8))
+        + n_r / (1.0 + 10.0_f64.powf(ph - 12.5))
+        + n_h / (1.0 + 10.0_f64.powf(ph - 6.5));
+    let neg = 1.0 / (1.0 + 10.0_f64.powf(3.6 - ph)) // C-terminus
+        + n_d / (1.0 + 10.0_f64.powf(3.9 - ph))
+        + n_e / (1.0 + 10.0_f64.powf(4.1 - ph))
+        + n_c / (1.0 + 10.0_f64.powf(8.5 - ph))
+        + n_y / (1.0 + 10.0_f64.powf(10.1 - ph));
+    pos - neg
+}
+
+/// Computes theoretical isoelectric point (`pI`) via 40-step Henderson-Hasselbalch bisection.
+pub fn compute_protein_isoelectric_point(aa_seq: &str) -> f64 {
+    let bytes: Vec<u8> = aa_seq
+        .bytes()
+        .filter(|b| b.is_ascii_alphabetic())
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    if bytes.is_empty() {
+        return 7.0;
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 14.0_f64;
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if peptide_net_charge_at_ph(&bytes, mid) > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    ((0.5 * (lo + hi)) * 100.0).round() / 100.0
+}
+
+fn shannon_entropy_and_homopolymer(seq: &str) -> (f64, usize) {
+    let mut counts = [0_usize; 26];
+    let mut total = 0_usize;
+    let mut max_run = 0_usize;
+    let mut cur_run = 0_usize;
+    let mut prev = 0_u8;
+    for b in seq.bytes() {
+        if b.is_ascii_alphabetic() {
+            let u = b.to_ascii_uppercase();
+            let idx = (u - b'A') as usize;
+            if idx < 26 {
+                counts[idx] += 1;
+                total += 1;
+                if u == prev {
+                    cur_run += 1;
+                } else {
+                    prev = u;
+                    cur_run = 1;
+                }
+                max_run = max_run.max(cur_run);
+            }
+        }
+    }
+    if total == 0 {
+        return (0.0, 0);
+    }
+    let tf = total as f64;
+    let mut h = 0.0_f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / tf;
+            h -= p * p.log2();
+        }
+    }
+    ((h * 1000.0).round() / 1000.0, max_run)
+}
+
+fn count_canonical_restriction_sites(dna_seq: &str) -> (usize, String) {
+    const ENZYMES: [(&str, &str); 8] = [
+        ("EcoRI", "GAATTC"),
+        ("BamHI", "GGATCC"),
+        ("HindIII", "AAGCTT"),
+        ("NotI", "GCGGCCGC"),
+        ("XhoI", "CTCGAG"),
+        ("PstI", "CTGCAG"),
+        ("SacI", "GAGCTC"),
+        ("KpnI", "GGTACC"),
+    ];
+    let clean: String = dna_seq
+        .bytes()
+        .filter(|b| b.is_ascii_alphabetic())
+        .map(|b| {
+            let u = b.to_ascii_uppercase();
+            if u == b'U' { 'T' } else { u as char }
+        })
+        .collect();
+    let mut total = 0_usize;
+    let mut hits = Vec::new();
+    for (name, motif) in ENZYMES {
+        let mut count = 0_usize;
+        let mut start = 0_usize;
+        while let Some(pos) = clean[start..].find(motif) {
+            count += 1;
+            start += pos + 1;
+        }
+        if count > 0 {
+            total += count;
+            hits.push(format!("{name}:{count}"));
+        }
+    }
+    let summary = if hits.is_empty() {
+        String::from("none")
+    } else {
+        hits.join("; ")
+    };
+    (total, summary)
+}
+
+fn count_tm_helices_kd(aa_bytes: &[u8]) -> usize {
+    const WIN: usize = 19;
+    if aa_bytes.len() < WIN {
+        return 0;
+    }
+    let mut segments = 0_usize;
+    let mut in_tm = false;
+    for win in aa_bytes.windows(WIN) {
+        let mean_kd = win.iter().map(|&b| kyte_doolittle_score(b)).sum::<f64>() / (WIN as f64);
+        if mean_kd >= 1.6 {
+            if !in_tm {
+                segments += 1;
+                in_tm = true;
+            }
+        } else if mean_kd < 1.2 {
+            in_tm = false;
+        }
+    }
+    segments
+}
+
+/// Computes Set-wide protein physicochemical properties (MW kDa, theoretical pI, net charge at pH 7.4,
+/// GRAVY, aromaticity, Ikai aliphatic index, Kyte-Doolittle TM helices) plus nucleotide Shannon entropy,
+/// max homopolymer run length, and 8-enzyme 6-cutter restriction site digest counts.
+pub fn compute_set_biophysical_audit(
+    set_name: &str,
+    records: &[VaultRecord],
+    code: GeneticCode,
+) -> SetBiophysicalAudit {
+    let mut rows = Vec::new();
+
+    for rec in records {
+        if rec.sequence.trim().is_empty() {
+            continue;
+        }
+        let is_protein = rec.data_type == NcbiDataType::Protein;
+        let (entropy, max_run) = shannon_entropy_and_homopolymer(&rec.sequence);
+        let (restriction_sites_total, restriction_enzyme_summary) = if is_protein {
+            (0, String::from("N/A (protein)"))
+        } else {
+            count_canonical_restriction_sites(&rec.sequence)
+        };
+
+        let aa_seq: String = if is_protein {
+            rec.sequence
+                .bytes()
+                .filter(|b| b.is_ascii_alphabetic())
+                .map(|b| b.to_ascii_uppercase() as char)
+                .collect()
+        } else {
+            let orfs = scan_six_frame_orfs(&rec.sequence, code, 15);
+            if let Some(best) = orfs.first() {
+                let clean: String = rec
+                    .sequence
+                    .bytes()
+                    .filter(|b| b.is_ascii_alphabetic())
+                    .map(|b| {
+                        let u = b.to_ascii_uppercase();
+                        if u == b'U' { 'T' } else { u as char }
+                    })
+                    .collect();
+                let s = best.start_bp.saturating_sub(1) as usize;
+                let e = (best.end_bp as usize).min(clean.len());
+                if s < e {
+                    let sub = &clean[s..e];
+                    let oriented = if best.strand == Strand::Reverse {
+                        reverse_complement(sub)
+                    } else {
+                        sub.to_string()
+                    };
+                    translate_dna_frame_with_table(&oriented, 0, code)
+                        .trim_end_matches('*')
+                        .to_string()
+                } else {
+                    translate_dna_frame_with_table(&rec.sequence, 0, code)
+                        .replace('*', "")
+                }
+            } else {
+                translate_dna_frame_with_table(&rec.sequence, 0, code).replace('*', "")
+            }
+        };
+
+        let aa_bytes: Vec<u8> = aa_seq
+            .bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_uppercase())
+            .collect();
+        let aa_len = aa_bytes.len();
+
+        let mw_kda = if aa_len == 0 {
+            0.0
+        } else {
+            let sum_da: f64 = aa_bytes.iter().map(|&b| residue_avg_mass_da(b)).sum();
+            let water_loss = ((aa_len.saturating_sub(1)) as f64) * 18.01528;
+            (((sum_da - water_loss) / 1000.0) * 1000.0).round() / 1000.0
+        };
+        let pi = compute_protein_isoelectric_point(&aa_seq);
+        let net_charge_ph74 = (peptide_net_charge_at_ph(&aa_bytes, 7.4) * 100.0).round() / 100.0;
+        let gravy = if aa_len == 0 {
+            0.0
+        } else {
+            let sum_kd: f64 = aa_bytes.iter().map(|&b| kyte_doolittle_score(b)).sum();
+            ((sum_kd / aa_len as f64) * 1000.0).round() / 1000.0
+        };
+
+        let mut n_aro = 0_usize;
+        let mut n_a = 0_usize;
+        let mut n_v = 0_usize;
+        let mut n_i = 0_usize;
+        let mut n_l = 0_usize;
+        for &b in &aa_bytes {
+            match b {
+                b'F' | b'W' | b'Y' => n_aro += 1,
+                b'A' => n_a += 1,
+                b'V' => n_v += 1,
+                b'I' => n_i += 1,
+                b'L' => n_l += 1,
+                _ => {}
+            }
+        }
+        let aromaticity_pct = if aa_len == 0 {
+            0.0
+        } else {
+            ((n_aro as f64 / aa_len as f64) * 10000.0).round() / 100.0
+        };
+        // Ikai (1980) Aliphatic Index = X(Ala) + 2.9 * X(Val) + 3.9 * (X(Ile) + X(Leu)) in mol%
+        let aliphatic_index = if aa_len == 0 {
+            0.0
+        } else {
+            let nf = aa_len as f64;
+            let ai = 100.0
+                * ((n_a as f64 / nf)
+                    + 2.9 * (n_v as f64 / nf)
+                    + 3.9 * ((n_i + n_l) as f64 / nf));
+            (ai * 100.0).round() / 100.0
+        };
+        let tm_helix_segments = count_tm_helices_kd(&aa_bytes);
+
+        rows.push(BiophysicalRecordProfile {
+            accession: rec.accession.clone(),
+            organism: rec.organism.clone(),
+            data_type: rec.data_type.label().to_string(),
+            source_alphabet: if is_protein {
+                String::from("Protein")
+            } else {
+                String::from("Nucleotide->ORF")
+            },
+            aa_length: aa_len,
+            molecular_weight_kda: mw_kda,
+            isoelectric_point_pi: pi,
+            net_charge_ph74,
+            gravy,
+            aromaticity_pct,
+            aliphatic_index,
+            tm_helix_segments,
+            shannon_entropy_bits: entropy,
+            max_homopolymer_run: max_run,
+            restriction_sites_total,
+            restriction_enzyme_summary,
+        });
+    }
+
+    let n = rows.len().max(1) as f64;
+    let mean_mw_kda = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.molecular_weight_kda).sum::<f64>() / n * 1000.0).round() / 1000.0
+    };
+    let mean_pi = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.isoelectric_point_pi).sum::<f64>() / n * 100.0).round() / 100.0
+    };
+    let mean_gravy = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.gravy).sum::<f64>() / n * 1000.0).round() / 1000.0
+    };
+    let mean_aliphatic_index = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.aliphatic_index).sum::<f64>() / n * 100.0).round() / 100.0
+    };
+    let mean_shannon_entropy_bits = if rows.is_empty() {
+        0.0
+    } else {
+        (rows.iter().map(|r| r.shannon_entropy_bits).sum::<f64>() / n * 1000.0).round() / 1000.0
+    };
+    let total_tm_helix_records = rows.iter().filter(|r| r.tm_helix_segments > 0).count();
+    let total_restriction_sites = rows.iter().map(|r| r.restriction_sites_total).sum();
+
+    let genetic_code = match code {
+        GeneticCode::Standard => String::from("Table 1 (Standard)"),
+        GeneticCode::VertebrateMitochondrial => String::from("Table 2 (Vertebrate Mitochondrial)"),
+    };
+
+    SetBiophysicalAudit {
+        schema_version: String::from("genbank-vault-biophysical-audit/v1"),
+        set_name: set_name.to_string(),
+        genetic_code,
+        analyzed_records: rows.len(),
+        mean_mw_kda,
+        mean_pi,
+        mean_gravy,
+        mean_aliphatic_index,
+        mean_shannon_entropy_bits,
+        total_tm_helix_records,
+        total_restriction_sites,
+        rows,
+    }
+}
+
+pub fn format_set_biophysical_audit_json(audit: &SetBiophysicalAudit) -> Result<String, String> {
+    serde_json::to_string_pretty(audit)
+        .map_err(|e| format!("Failed serializing biophysical audit JSON: {e}"))
+}
+
+pub fn format_set_biophysical_audit_csv(audit: &SetBiophysicalAudit) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(
+        "set_name,genetic_code,accession,organism,data_type,source_alphabet,aa_length,mw_kda,pi,net_charge_ph74,gravy,aromaticity_pct,aliphatic_index,tm_helix_segments,shannon_entropy_bits,max_homopolymer_run,restriction_sites_total,restriction_enzyme_summary\n",
+    );
+    for r in &audit.rows {
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{:.3},{:.2},{:.2},{:.3},{:.2},{:.2},{},{:.3},{},{},{}",
+            csv_escape_field(&audit.set_name),
+            csv_escape_field(&audit.genetic_code),
+            csv_escape_field(&r.accession),
+            csv_escape_field(&r.organism),
+            csv_escape_field(&r.data_type),
+            csv_escape_field(&r.source_alphabet),
+            r.aa_length,
+            r.molecular_weight_kda,
+            r.isoelectric_point_pi,
+            r.net_charge_ph74,
+            r.gravy,
+            r.aromaticity_pct,
+            r.aliphatic_index,
+            r.tm_helix_segments,
+            r.shannon_entropy_bits,
+            r.max_homopolymer_run,
+            r.restriction_sites_total,
+            csv_escape_field(&r.restriction_enzyme_summary)
+        );
+    }
+    out
+}

@@ -934,3 +934,127 @@ fn test_sqlite_set_codon_audit_and_ctrl_k_modal() {
     assert!(app.show_codon_audit_modal);
 }
 
+#[test]
+fn test_biophysical_protein_pi_mw_gravy_tm_and_restriction_digest() {
+    use ncbi_genome_vault::exporter::{
+        compute_protein_isoelectric_point, compute_set_biophysical_audit,
+        format_set_biophysical_audit_csv, format_set_biophysical_audit_json,
+    };
+    use ncbi_genome_vault::parsers::GeneticCode;
+
+    let pi_acidic = compute_protein_isoelectric_point("DDDDDDEEEEEE");
+    let pi_basic = compute_protein_isoelectric_point("KKKKKKRRRRRR");
+    assert!(pi_acidic < 4.5, "Acidic peptide pI should be < 4.5, got {pi_acidic}");
+    assert!(pi_basic > 10.5, "Basic peptide pI should be > 10.5, got {pi_basic}");
+
+    let mut rec_prot = build_verified_seed_catalog()
+        .into_iter()
+        .find(|r| r.data_type == NcbiDataType::Protein)
+        .expect("protein seed");
+    rec_prot.accession = "SYN_TM_PROT".to_string();
+    // 25 hydrophobic Ile/Val/Leu residues -> 1 TM helix segment, high GRAVY & aliphatic index
+    rec_prot.sequence = "IVLIVLIVLIVLIVLIVLIVLIVLI".to_string();
+    rec_prot.length = rec_prot.sequence.len() as u64;
+
+    let mut rec_dna = build_verified_seed_catalog()
+        .into_iter()
+        .find(|r| r.data_type == NcbiDataType::Nucleotide)
+        .expect("nucleotide seed");
+    rec_dna.accession = "SYN_DIGEST_DNA".to_string();
+    // Contains EcoRI (GAATTC), BamHI (GGATCC), HindIII (AAGCTT), hydrophilic Lys/Asp/Glu codons, and 6-A homopolymer run
+    rec_dna.sequence = format!(
+        "ATG{}GAATTC{}GGATCC{}AAGCTTAAAAAATAA",
+        "AAAGATGAG".repeat(4),
+        "AAAGAT".repeat(3),
+        "GAGAAA".repeat(3)
+    );
+    rec_dna.length = rec_dna.sequence.len() as u64;
+
+    let audit = compute_set_biophysical_audit(
+        "Biophysical Synthetic",
+        &[rec_prot, rec_dna],
+        GeneticCode::Standard,
+    );
+    assert_eq!(audit.analyzed_records, 2);
+    assert_eq!(audit.total_tm_helix_records, 1);
+    assert!(audit.total_restriction_sites >= 3);
+
+    let prot_row = audit
+        .rows
+        .iter()
+        .find(|r| r.accession == "SYN_TM_PROT")
+        .expect("protein row");
+    assert_eq!(prot_row.tm_helix_segments, 1);
+    assert!(prot_row.gravy > 3.5);
+    assert!(prot_row.aliphatic_index > 300.0);
+    assert!(prot_row.molecular_weight_kda > 2.5);
+
+    let dna_row = audit
+        .rows
+        .iter()
+        .find(|r| r.accession == "SYN_DIGEST_DNA")
+        .expect("dna row");
+    assert!(dna_row.restriction_enzyme_summary.contains("EcoRI:1"));
+    assert!(dna_row.restriction_enzyme_summary.contains("BamHI:1"));
+    assert!(dna_row.restriction_enzyme_summary.contains("HindIII:1"));
+    assert!(dna_row.max_homopolymer_run >= 6);
+    assert!(dna_row.shannon_entropy_bits > 1.5 && dna_row.shannon_entropy_bits <= 2.01);
+
+    let json = format_set_biophysical_audit_json(&audit).expect("biophysical json");
+    assert!(json.contains("\"isoelectric_point_pi\""));
+    let csv = format_set_biophysical_audit_csv(&audit);
+    assert_eq!(csv.lines().count(), 3);
+    assert!(csv.contains("mw_kda,pi,net_charge_ph74,gravy"));
+}
+
+#[test]
+fn test_sqlite_set_biophysical_audit_and_ctrl_k_modal() {
+    use ncbi_genome_vault::parsers::GeneticCode;
+
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+    let audit = vault
+        .build_set_biophysical_audit("Homo sapiens COX1", GeneticCode::VertebrateMitochondrial)
+        .expect("biophysical audit on seeded COX1 set");
+    assert!(audit.analyzed_records >= 1);
+    assert!(audit.mean_mw_kda > 0.0);
+
+    let mut app = GenomeVaultApp::new(vault, None);
+    let ctx = egui::Context::default();
+    assert!(!app.show_biophysical_audit_modal);
+
+    let mut raw_open = egui::RawInput::default();
+    raw_open.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_open.modifiers = egui::Modifiers::CTRL;
+    raw_open.events.push(egui::Event::Key {
+        key: egui::Key::K,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL,
+    });
+    let _ = ctx.run(raw_open, |c| app.ui_step(c));
+    assert!(app.show_command_palette);
+
+    let mut raw_text = egui::RawInput::default();
+    raw_text.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_text.events.push(egui::Event::Text("biophysical".to_string()));
+    let _ = ctx.run(raw_text, |c| app.ui_step(c));
+
+    let mut raw_enter = egui::RawInput::default();
+    raw_enter.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_enter.events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw_enter, |c| app.ui_step(c));
+
+    assert!(!app.show_command_palette);
+    assert!(app.show_biophysical_audit_modal);
+}
+

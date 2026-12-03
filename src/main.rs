@@ -18,9 +18,10 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ncbi_genome_vault::exporter::{
-    export_region, format_set_codon_audit_csv, format_set_codon_audit_json,
-    format_set_kmer_audit_csv, format_set_kmer_audit_json, format_set_summary_csv,
-    format_set_summary_json, MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
+    export_region, format_set_biophysical_audit_csv, format_set_biophysical_audit_json,
+    format_set_codon_audit_csv, format_set_codon_audit_json, format_set_kmer_audit_csv,
+    format_set_kmer_audit_json, format_set_summary_csv, format_set_summary_json,
+    MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
 };
 use ncbi_genome_vault::gui::GenomeVaultApp;
 use ncbi_genome_vault::icon::app_egui_icon;
@@ -166,6 +167,15 @@ enum Commands {
         /// Optional CSV output path for `--codon-audit`
         #[arg(long)]
         codon_csv: Option<PathBuf>,
+        /// Compute Set-wide Protein Physicochemical (MW, pI, GRAVY, Aliphatic Index, TM) & Restriction Digest Audit
+        #[arg(long)]
+        biophysical_audit: Option<String>,
+        /// Optional JSON output path for `--biophysical-audit`
+        #[arg(long)]
+        biophysical_json: Option<PathBuf>,
+        /// Optional CSV output path for `--biophysical-audit`
+        #[arg(long)]
+        biophysical_csv: Option<PathBuf>,
         /// FASTA sequence line wrap width (`0` outputs single unwrapped sequence lines)
         #[arg(long, default_value_t = 70)]
         wrap: usize,
@@ -377,11 +387,38 @@ fn main() -> anyhow::Result<()> {
             codon_table,
             codon_json,
             codon_csv,
+            biophysical_audit,
+            biophysical_json,
+            biophysical_csv,
             wrap,
             header_style,
             alphabet,
         } => {
-            if let Some(set_name) = codon_audit {
+            if let Some(set_name) = biophysical_audit {
+                let code = match codon_table.trim().to_ascii_lowercase().as_str() {
+                    "vert-mito" | "vert_mito" | "mito" | "2" | "table2" => {
+                        GeneticCode::VertebrateMitochondrial
+                    }
+                    _ => GeneticCode::Standard,
+                };
+                let audit = vault
+                    .build_set_biophysical_audit(&set_name, code)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let json_txt =
+                    format_set_biophysical_audit_json(&audit).map_err(|e| anyhow::anyhow!(e))?;
+                let csv_txt = format_set_biophysical_audit_csv(&audit);
+                if let Some(ref jp) = biophysical_json {
+                    std::fs::write(jp, &json_txt)?;
+                    println!("Saved Set Biophysical & Restriction Audit JSON -> {:?}", jp);
+                }
+                if let Some(ref cp) = biophysical_csv {
+                    std::fs::write(cp, &csv_txt)?;
+                    println!("Saved Set Biophysical & Restriction Audit CSV -> {:?}", cp);
+                }
+                if biophysical_json.is_none() && biophysical_csv.is_none() {
+                    println!("{}", json_txt);
+                }
+            } else if let Some(set_name) = codon_audit {
                 let code = match codon_table.trim().to_ascii_lowercase().as_str() {
                     "vert-mito" | "vert_mito" | "mito" | "2" | "table2" => {
                         GeneticCode::VertebrateMitochondrial
