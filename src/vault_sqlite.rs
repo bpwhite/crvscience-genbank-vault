@@ -358,6 +358,23 @@ impl SqliteGenomeVault {
         ))
     }
 
+    /// Computes Set-wide SantaLucia (1998) Unified Nearest-Neighbor PCR primer `T_m` &
+    /// candidate amplicon QC audit across all nucleotide records in a named `RecordSet`.
+    pub fn build_set_primer_audit(
+        &self,
+        set_name: &str,
+        na_mm: f64,
+        oligo_nm: f64,
+    ) -> Result<crate::exporter::SetPrimerAudit, String> {
+        let records = self.get_records_in_set(set_name)?;
+        if records.is_empty() {
+            return Err(format!("Set '{}' contains no locally cached records.", set_name));
+        }
+        Ok(crate::exporter::compute_set_primer_audit(
+            set_name, &records, na_mm, oligo_nm,
+        ))
+    }
+
     /// Batch downloads (or resolves from cache / queues offline) multiple selected accessions directly into a named `RecordSet`.
     pub fn download_entries_to_set(
         &self,

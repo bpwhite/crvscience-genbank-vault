@@ -2225,3 +2225,468 @@ pub fn format_set_biophysical_audit_csv(audit: &SetBiophysicalAudit) -> String {
     }
     out
 }
+
+/// SantaLucia (1998) PNAS 95:1460-1465 unified DNA nearest-neighbor parameters
+/// `(delta_h_kcal_per_mol, delta_s_cal_per_mol_k)` for a 5'->3' dinucleotide step.
+fn santalucia_nn_step(b1: u8, b2: u8) -> (f64, f64) {
+    match (b1, b2) {
+        (b'A', b'A') | (b'T', b'T') => (-7.9, -22.2),
+        (b'A', b'T') => (-7.2, -20.4),
+        (b'T', b'A') => (-7.2, -21.3),
+        (b'C', b'A') | (b'T', b'G') => (-8.5, -22.7),
+        (b'G', b'T') | (b'A', b'C') => (-8.4, -22.4),
+        (b'C', b'T') | (b'A', b'G') => (-7.8, -21.0),
+        (b'G', b'A') | (b'T', b'C') => (-8.2, -22.2),
+        (b'C', b'G') => (-10.6, -27.2),
+        (b'G', b'C') => (-9.8, -24.4),
+        (b'G', b'G') | (b'C', b'C') => (-8.0, -19.9),
+        _ => (-8.0, -21.5),
+    }
+}
+
+fn dna_complement_byte(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'T' | b'U' => b'A',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'N',
+    }
+}
+
+fn dna_revcomp_bytes(seq: &[u8]) -> Vec<u8> {
+    seq.iter().rev().map(|&b| dna_complement_byte(b)).collect()
+}
+
+/// Computes DNA oligonucleotide melting temperature `T_m` (°C) using the
+/// SantaLucia (1998) Unified Nearest-Neighbor thermodynamic model with
+/// monovalent `[Na+]` salt correction (`na_mm`, default 50 mM) and total
+/// strand concentration (`oligo_nm`, default 250 nM).
+pub fn compute_oligo_nn_tm_c(oligo: &str, na_mm: f64, oligo_nm: f64) -> f64 {
+    let clean: Vec<u8> = oligo
+        .bytes()
+        .map(|b| match b.to_ascii_uppercase() {
+            b'U' => b'T',
+            other => other,
+        })
+        .filter(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        .collect();
+    if clean.len() < 2 {
+        return 0.0;
+    }
+
+    let mut dh = 0.0_f64;
+    let mut ds = 0.0_f64;
+
+    // Terminal initiation parameters (SantaLucia 1998 Table 1)
+    for &end_base in &[clean[0], clean[clean.len() - 1]] {
+        match end_base {
+            b'G' | b'C' => {
+                dh += 0.1;
+                ds += -2.8;
+            }
+            _ => {
+                dh += 2.3;
+                ds += 4.1;
+            }
+        }
+    }
+
+    for w in clean.windows(2) {
+        let (step_h, step_s) = santalucia_nn_step(w[0], w[1]);
+        dh += step_h;
+        ds += step_s;
+    }
+
+    let rc = dna_revcomp_bytes(&clean);
+    let is_self_comp = clean == rc;
+    if is_self_comp {
+        ds -= 1.4;
+    }
+
+    let na_molar = (na_mm.clamp(1.0, 2000.0)) * 1e-3;
+    let ds_salt = ds + 0.368 * ((clean.len() - 1) as f64) * na_molar.ln();
+
+    let r_gas = 1.9872_f64; // cal / (mol * K)
+    let c_total = (oligo_nm.clamp(1.0, 100_000.0)) * 1e-9;
+    let denom_factor = if is_self_comp { 1.0 } else { 4.0 };
+    let denom = ds_salt + r_gas * (c_total / denom_factor).ln();
+    if denom.abs() < 1e-9 {
+        return 0.0;
+    }
+    let tm_c = (dh * 1000.0) / denom - 273.15;
+    (tm_c * 100.0).round() / 100.0
+}
+
+fn oligo_gc_pct(seq: &[u8]) -> f64 {
+    if seq.is_empty() {
+        return 0.0;
+    }
+    let gc = seq.iter().filter(|&&b| b == b'G' || b == b'C').count();
+    (gc as f64 / seq.len() as f64) * 100.0
+}
+
+fn oligo_max_homopolymer(seq: &[u8]) -> usize {
+    let mut best = 0_usize;
+    let mut cur = 0_usize;
+    let mut prev = 0_u8;
+    for &b in seq {
+        if b == prev {
+            cur += 1;
+        } else {
+            prev = b;
+            cur = 1;
+        }
+        if cur > best {
+            best = cur;
+        }
+    }
+    best
+}
+
+fn oligo_self_dimer_max_run(seq: &[u8]) -> usize {
+    let n = seq.len();
+    if n == 0 {
+        return 0;
+    }
+    let rc = dna_revcomp_bytes(seq);
+    let mut best = 0_usize;
+    for shift in -(n as isize - 1)..=(n as isize - 1) {
+        let mut run = 0_usize;
+        for i in 0..n {
+            let j = i as isize + shift;
+            if j >= 0 && (j as usize) < n && seq[i] == rc[j as usize] {
+                run += 1;
+                if run > best {
+                    best = run;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+    best
+}
+
+fn oligo_hairpin_max_stem(seq: &[u8]) -> usize {
+    let n = seq.len();
+    if n < 10 {
+        return 0;
+    }
+    let mut best = 0_usize;
+    for stem_len in 3..=(n / 2).min(8) {
+        for i in 0..n {
+            if i + stem_len + 3 >= n {
+                break;
+            }
+            for loop_len in 3..=8 {
+                let j = i + stem_len + loop_len;
+                if j + stem_len > n {
+                    break;
+                }
+                let mut matches = 0_usize;
+                for k in 0..stem_len {
+                    if seq[i + k] == dna_complement_byte(seq[j + stem_len - 1 - k]) {
+                        matches += 1;
+                    }
+                }
+                if matches == stem_len && stem_len > best {
+                    best = stem_len;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn oligo_3prime_gc_clamp(seq: &[u8]) -> usize {
+    let tail_start = seq.len().saturating_sub(5);
+    seq[tail_start..]
+        .iter()
+        .filter(|&&b| b == b'G' || b == b'C')
+        .count()
+}
+
+fn score_single_primer(seq: &[u8], na_mm: f64, oligo_nm: f64) -> (f64, f64, f64, usize, usize, usize, usize) {
+    let s = String::from_utf8_lossy(seq);
+    let tm = compute_oligo_nn_tm_c(&s, na_mm, oligo_nm);
+    let gc = oligo_gc_pct(seq);
+    let homo = oligo_max_homopolymer(seq);
+    let dimer = oligo_self_dimer_max_run(seq);
+    let hairpin = oligo_hairpin_max_stem(seq);
+    let clamp = oligo_3prime_gc_clamp(seq);
+
+    let mut penalty = (tm - 60.0).abs() * 1.4;
+    if !(40.0..=60.0).contains(&gc) {
+        penalty += (gc - 50.0).abs() * 0.35;
+    }
+    if homo >= 4 {
+        penalty += ((homo - 3) as f64) * 3.0;
+    }
+    if dimer >= 5 {
+        penalty += ((dimer - 4) as f64) * 2.5;
+    }
+    if hairpin >= 4 {
+        penalty += ((hairpin - 3) as f64) * 3.0;
+    }
+    if clamp == 0 || clamp >= 4 {
+        penalty += 2.5;
+    }
+    (penalty, tm, gc, homo, dimer, hairpin, clamp)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrimerAuditRow {
+    pub accession: String,
+    pub organism: String,
+    pub seq_len_bp: usize,
+    pub fwd_primer: String,
+    pub fwd_start_1based: usize,
+    pub fwd_tm_c: f64,
+    pub fwd_gc_pct: f64,
+    pub rev_primer: String,
+    pub rev_end_1based: usize,
+    pub rev_tm_c: f64,
+    pub rev_gc_pct: f64,
+    pub tm_delta_c: f64,
+    pub amplicon_len_bp: usize,
+    pub amplicon_gc_pct: f64,
+    pub max_self_dimer_bp: usize,
+    pub max_hairpin_stem_bp: usize,
+    pub max_homopolymer_run: usize,
+    pub qc_grade: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetPrimerAudit {
+    pub set_name: String,
+    pub na_mm: f64,
+    pub oligo_nm: f64,
+    pub analyzed_nucleotide_records: usize,
+    pub optimal_pairs: usize,
+    pub acceptable_pairs: usize,
+    pub caution_pairs: usize,
+    pub mean_primer_tm_c: f64,
+    pub mean_amplicon_len_bp: f64,
+    pub rows: Vec<PrimerAuditRow>,
+}
+
+/// Designs a candidate PCR primer pair (18-22 nt) for a single nucleotide sequence
+/// using SantaLucia (1998) Unified Nearest-Neighbor `T_m` and secondary-structure QC.
+pub fn design_best_primer_pair(
+    accession: &str,
+    organism: &str,
+    raw_seq: &str,
+    na_mm: f64,
+    oligo_nm: f64,
+) -> Option<PrimerAuditRow> {
+    let clean: Vec<u8> = raw_seq
+        .bytes()
+        .map(|b| match b.to_ascii_uppercase() {
+            b'U' => b'T',
+            other => other,
+        })
+        .filter(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        .collect();
+    let n = clean.len();
+    if n < 60 {
+        return None;
+    }
+
+    // Bound search window for very long chromosomes/mitogenomes so audit stays instant
+    let scan_limit = n.min(4000);
+    let primer_len = 20_usize.min(scan_limit / 3);
+    let (min_amp, max_amp) = if scan_limit >= 260 {
+        (150_usize, 550_usize.min(scan_limit))
+    } else {
+        (50_usize.min(scan_limit), scan_limit)
+    };
+    let step = if scan_limit > 1200 { 25 } else { 10 };
+
+    // Collect top candidate forward and reverse windows
+    let mut fwd_cands: Vec<(usize, f64, f64, f64, usize, usize, usize)> = Vec::new();
+    let mut rev_cands: Vec<(usize, Vec<u8>, f64, f64, f64, usize, usize, usize)> = Vec::new();
+
+    let mut pos = 0_usize;
+    while pos + primer_len <= scan_limit {
+        let slice = &clean[pos..pos + primer_len];
+        let (pen, tm, gc, homo, dimer, hairpin, _clamp) =
+            score_single_primer(slice, na_mm, oligo_nm);
+        if pos + min_amp <= scan_limit {
+            fwd_cands.push((pos, pen, tm, gc, homo, dimer, hairpin));
+        }
+        if pos + primer_len >= min_amp {
+            let rc = dna_revcomp_bytes(slice);
+            let (rpen, rtm, rgc, rhomo, rdimer, rhairpin, _rclamp) =
+                score_single_primer(&rc, na_mm, oligo_nm);
+            rev_cands.push((pos + primer_len, rc, rpen, rtm, rgc, rhomo, rdimer, rhairpin));
+        }
+        pos += step;
+    }
+
+    fwd_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+    rev_cands.sort_by(|a, b| a.2.total_cmp(&b.2));
+    fwd_cands.truncate(24);
+    rev_cands.truncate(24);
+
+    let mut best_pair: Option<(f64, PrimerAuditRow)> = None;
+    for &(fpos, fpen, ftm, fgc, fhomo, fdimer, fhairpin) in &fwd_cands {
+        for (rend, rseq, rpen, rtm, rgc, rhomo, rdimer, rhairpin) in &rev_cands {
+            if *rend <= fpos + primer_len {
+                continue;
+            }
+            let amp_len = *rend - fpos;
+            if amp_len < min_amp || amp_len > max_amp {
+                continue;
+            }
+            let tm_delta = (ftm - *rtm).abs();
+            let total_pen = fpen + *rpen + tm_delta * 2.0;
+            let replace = match &best_pair {
+                Some((cur_pen, _)) => total_pen < *cur_pen,
+                None => true,
+            };
+            if replace {
+                let amp_gc = oligo_gc_pct(&clean[fpos..*rend]);
+                let max_dimer = fdimer.max(*rdimer);
+                let max_hairpin = fhairpin.max(*rhairpin);
+                let max_homo = fhomo.max(*rhomo);
+                let qc_grade = if tm_delta <= 2.5
+                    && (54.0..=66.0).contains(&ftm)
+                    && (54.0..=66.0).contains(rtm)
+                    && max_dimer <= 5
+                    && max_hairpin <= 4
+                    && max_homo <= 4
+                {
+                    "Optimal"
+                } else if tm_delta <= 5.0 && (48.0..=72.0).contains(&ftm) && (48.0..=72.0).contains(rtm) {
+                    "Acceptable"
+                } else {
+                    "Caution"
+                };
+
+                let row = PrimerAuditRow {
+                    accession: accession.to_string(),
+                    organism: organism.to_string(),
+                    seq_len_bp: n,
+                    fwd_primer: String::from_utf8_lossy(&clean[fpos..fpos + primer_len]).to_string(),
+                    fwd_start_1based: fpos + 1,
+                    fwd_tm_c: ftm,
+                    fwd_gc_pct: (fgc * 10.0).round() / 10.0,
+                    rev_primer: String::from_utf8_lossy(rseq).to_string(),
+                    rev_end_1based: *rend,
+                    rev_tm_c: *rtm,
+                    rev_gc_pct: (*rgc * 10.0).round() / 10.0,
+                    tm_delta_c: (tm_delta * 100.0).round() / 100.0,
+                    amplicon_len_bp: amp_len,
+                    amplicon_gc_pct: (amp_gc * 10.0).round() / 10.0,
+                    max_self_dimer_bp: max_dimer,
+                    max_hairpin_stem_bp: max_hairpin,
+                    max_homopolymer_run: max_homo,
+                    qc_grade: qc_grade.to_string(),
+                };
+                best_pair = Some((total_pen, row));
+            }
+        }
+    }
+
+    best_pair.map(|(_, row)| row)
+}
+
+/// Computes a Set-wide PCR primer thermodynamic & amplicon QC audit across all
+/// nucleotide records in a Set using SantaLucia (1998) Nearest-Neighbor `T_m`.
+pub fn compute_set_primer_audit(
+    set_name: &str,
+    records: &[VaultRecord],
+    na_mm: f64,
+    oligo_nm: f64,
+) -> SetPrimerAudit {
+    let mut rows = Vec::new();
+    let mut optimal_pairs = 0_usize;
+    let mut acceptable_pairs = 0_usize;
+    let mut caution_pairs = 0_usize;
+    let mut sum_tm = 0.0_f64;
+    let mut sum_amp = 0.0_f64;
+
+    for rec in records {
+        if rec.data_type == NcbiDataType::Protein || rec.sequence.len() < 60 {
+            continue;
+        }
+        if let Some(row) =
+            design_best_primer_pair(&rec.accession, &rec.organism, &rec.sequence, na_mm, oligo_nm)
+        {
+            match row.qc_grade.as_str() {
+                "Optimal" => optimal_pairs += 1,
+                "Acceptable" => acceptable_pairs += 1,
+                _ => caution_pairs += 1,
+            }
+            sum_tm += 0.5 * (row.fwd_tm_c + row.rev_tm_c);
+            sum_amp += row.amplicon_len_bp as f64;
+            rows.push(row);
+        }
+    }
+
+    let n = rows.len();
+    let mean_primer_tm_c = if n > 0 {
+        ((sum_tm / n as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let mean_amplicon_len_bp = if n > 0 {
+        ((sum_amp / n as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    SetPrimerAudit {
+        set_name: set_name.to_string(),
+        na_mm,
+        oligo_nm,
+        analyzed_nucleotide_records: n,
+        optimal_pairs,
+        acceptable_pairs,
+        caution_pairs,
+        mean_primer_tm_c,
+        mean_amplicon_len_bp,
+        rows,
+    }
+}
+
+pub fn format_set_primer_audit_json(audit: &SetPrimerAudit) -> Result<String, String> {
+    serde_json::to_string_pretty(audit)
+        .map_err(|e| format!("Failed serializing primer audit JSON: {e}"))
+}
+
+pub fn format_set_primer_audit_csv(audit: &SetPrimerAudit) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(
+        "set_name,na_mm,oligo_nm,accession,organism,seq_len_bp,fwd_primer,fwd_start_1based,fwd_tm_c,fwd_gc_pct,rev_primer,rev_end_1based,rev_tm_c,rev_gc_pct,tm_delta_c,amplicon_len_bp,amplicon_gc_pct,max_self_dimer_bp,max_hairpin_stem_bp,max_homopolymer_run,qc_grade\n",
+    );
+    for r in &audit.rows {
+        let _ = writeln!(
+            out,
+            "{},{:.1},{:.1},{},{},{},{},{},{:.2},{:.1},{},{},{:.2},{:.1},{:.2},{},{:.1},{},{},{},{}",
+            csv_escape_field(&audit.set_name),
+            audit.na_mm,
+            audit.oligo_nm,
+            csv_escape_field(&r.accession),
+            csv_escape_field(&r.organism),
+            r.seq_len_bp,
+            csv_escape_field(&r.fwd_primer),
+            r.fwd_start_1based,
+            r.fwd_tm_c,
+            r.fwd_gc_pct,
+            csv_escape_field(&r.rev_primer),
+            r.rev_end_1based,
+            r.rev_tm_c,
+            r.rev_gc_pct,
+            r.tm_delta_c,
+            r.amplicon_len_bp,
+            r.amplicon_gc_pct,
+            r.max_self_dimer_bp,
+            r.max_hairpin_stem_bp,
+            r.max_homopolymer_run,
+            csv_escape_field(&r.qc_grade)
+        );
+    }
+    out
+}

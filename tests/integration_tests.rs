@@ -1058,3 +1058,88 @@ fn test_sqlite_set_biophysical_audit_and_ctrl_k_modal() {
     assert!(app.show_biophysical_audit_modal);
 }
 
+#[test]
+fn test_santalucia_nn_primer_tm_monotonicity_and_amplicon_design() {
+    use ncbi_genome_vault::exporter::{
+        compute_oligo_nn_tm_c, compute_set_primer_audit, format_set_primer_audit_csv,
+        format_set_primer_audit_json,
+    };
+
+    // GC-rich oligo must have strictly higher Tm than AT-rich oligo of equal length
+    let tm_at = compute_oligo_nn_tm_c("ATATATATATATATATATAT", 50.0, 250.0);
+    let tm_gc = compute_oligo_nn_tm_c("GCGCGCGCGCGCGCGCGCGC", 50.0, 250.0);
+    assert!(
+        tm_gc > tm_at + 20.0,
+        "GC-rich Tm ({tm_gc}) must exceed AT-rich Tm ({tm_at}) by > 20 C"
+    );
+
+    // Higher monovalent [Na+] salt must stabilize duplex and raise Tm
+    let tm_low_salt = compute_oligo_nn_tm_c("CGTAGCTGATCGATGCTAGC", 25.0, 250.0);
+    let tm_high_salt = compute_oligo_nn_tm_c("CGTAGCTGATCGATGCTAGC", 200.0, 250.0);
+    assert!(
+        tm_high_salt > tm_low_salt + 5.0,
+        "Higher [Na+] ({tm_high_salt}) must increase Tm over lower [Na+] ({tm_low_salt})"
+    );
+
+    let seed_records = build_verified_seed_catalog();
+    let audit = compute_set_primer_audit("Seeded Panel", &seed_records, 50.0, 250.0);
+    assert!(audit.analyzed_nucleotide_records >= 3);
+    assert!(audit.mean_primer_tm_c > 45.0 && audit.mean_primer_tm_c < 75.0);
+    assert!(audit.mean_amplicon_len_bp >= 100.0);
+
+    let json = format_set_primer_audit_json(&audit).expect("primer audit json");
+    assert!(json.contains("\"fwd_tm_c\""));
+    let csv = format_set_primer_audit_csv(&audit);
+    assert!(csv.starts_with("set_name,na_mm,oligo_nm,accession,organism,seq_len_bp,fwd_primer"));
+    assert_eq!(csv.lines().count(), audit.rows.len() + 1);
+}
+
+#[test]
+fn test_sqlite_set_primer_audit_and_ctrl_k_modal() {
+    let vault = SqliteGenomeVault::open_in_memory().expect("in-memory vault");
+    vault
+        .ensure_baseline_seeded(&build_verified_seed_catalog(), &build_verified_seed_sets())
+        .expect("seed");
+    let audit = vault
+        .build_set_primer_audit("Homo sapiens COX1", 50.0, 250.0)
+        .expect("primer audit on seeded COX1 set");
+    assert!(audit.analyzed_nucleotide_records >= 1);
+    assert!(audit.rows.iter().all(|r| r.fwd_primer.len() >= 18 && r.rev_primer.len() >= 18));
+
+    let mut app = GenomeVaultApp::new(vault, None);
+    let ctx = egui::Context::default();
+    assert!(!app.show_primer_audit_modal);
+
+    let mut raw_open = egui::RawInput::default();
+    raw_open.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_open.modifiers = egui::Modifiers::CTRL;
+    raw_open.events.push(egui::Event::Key {
+        key: egui::Key::K,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL,
+    });
+    let _ = ctx.run(raw_open, |c| app.ui_step(c));
+    assert!(app.show_command_palette);
+
+    let mut raw_text = egui::RawInput::default();
+    raw_text.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_text.events.push(egui::Event::Text("santalucia".to_string()));
+    let _ = ctx.run(raw_text, |c| app.ui_step(c));
+
+    let mut raw_enter = egui::RawInput::default();
+    raw_enter.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+    raw_enter.events.push(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw_enter, |c| app.ui_step(c));
+
+    assert!(!app.show_command_palette);
+    assert!(app.show_primer_audit_modal);
+}
+

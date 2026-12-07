@@ -20,8 +20,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ncbi_genome_vault::exporter::{
     export_region, format_set_biophysical_audit_csv, format_set_biophysical_audit_json,
     format_set_codon_audit_csv, format_set_codon_audit_json, format_set_kmer_audit_csv,
-    format_set_kmer_audit_json, format_set_summary_csv, format_set_summary_json,
-    MultiFastaAlphabetFilter, MultiFastaHeaderStyle, MultiFastaOptions,
+    format_set_kmer_audit_json, format_set_primer_audit_csv, format_set_primer_audit_json,
+    format_set_summary_csv, format_set_summary_json, MultiFastaAlphabetFilter,
+    MultiFastaHeaderStyle, MultiFastaOptions,
 };
 use ncbi_genome_vault::gui::GenomeVaultApp;
 use ncbi_genome_vault::icon::app_egui_icon;
@@ -176,6 +177,18 @@ enum Commands {
         /// Optional CSV output path for `--biophysical-audit`
         #[arg(long)]
         biophysical_csv: Option<PathBuf>,
+        /// Compute Set-wide SantaLucia (1998) Nearest-Neighbor PCR Primer & Amplicon QC Audit
+        #[arg(long)]
+        primer_audit: Option<String>,
+        /// Monovalent `[Na+]` concentration in mM for `--primer-audit` (default 50.0 mM)
+        #[arg(long, default_value_t = 50.0)]
+        primer_na_mm: f64,
+        /// Optional JSON output path for `--primer-audit`
+        #[arg(long)]
+        primer_json: Option<PathBuf>,
+        /// Optional CSV output path for `--primer-audit`
+        #[arg(long)]
+        primer_csv: Option<PathBuf>,
         /// FASTA sequence line wrap width (`0` outputs single unwrapped sequence lines)
         #[arg(long, default_value_t = 70)]
         wrap: usize,
@@ -390,11 +403,33 @@ fn main() -> anyhow::Result<()> {
             biophysical_audit,
             biophysical_json,
             biophysical_csv,
+            primer_audit,
+            primer_na_mm,
+            primer_json,
+            primer_csv,
             wrap,
             header_style,
             alphabet,
         } => {
-            if let Some(set_name) = biophysical_audit {
+            if let Some(set_name) = primer_audit {
+                let audit = vault
+                    .build_set_primer_audit(&set_name, primer_na_mm, 250.0)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let json_txt =
+                    format_set_primer_audit_json(&audit).map_err(|e| anyhow::anyhow!(e))?;
+                let csv_txt = format_set_primer_audit_csv(&audit);
+                if let Some(ref jp) = primer_json {
+                    std::fs::write(jp, &json_txt)?;
+                    println!("Saved Set Primer & NN-Tm Audit JSON -> {:?}", jp);
+                }
+                if let Some(ref cp) = primer_csv {
+                    std::fs::write(cp, &csv_txt)?;
+                    println!("Saved Set Primer & NN-Tm Audit CSV -> {:?}", cp);
+                }
+                if primer_json.is_none() && primer_csv.is_none() {
+                    println!("{}", json_txt);
+                }
+            } else if let Some(set_name) = biophysical_audit {
                 let code = match codon_table.trim().to_ascii_lowercase().as_str() {
                     "vert-mito" | "vert_mito" | "mito" | "2" | "table2" => {
                         GeneticCode::VertebrateMitochondrial
